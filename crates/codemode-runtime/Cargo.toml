@@ -1,0 +1,23 @@
+[package]
+name = "codemode-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sandboxed in-process TypeScript/JavaScript runtime with typed MCP tool bindings"
+
+[lints]
+workspace = true
+
+[dependencies]
+boa_engine = { workspace = true }
+codemode-schema = { path = "../codemode-schema" }
+oxc_allocator = { workspace = true }
+oxc_codegen = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_semantic = { workspace = true }
+oxc_span = { workspace = true }
+oxc_transformer = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

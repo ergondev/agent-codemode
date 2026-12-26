@@ -1,0 +1,22 @@
+[package]
+name = "codemode-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI and stdio MCP server binary for agent-codemode"
+
+[[bin]]
+name = "agent-codemode"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { workspace = true }
+codemode-mcp = { path = "../codemode-mcp" }
+codemode-runtime = { path = "../codemode-runtime" }
+codemode-schema = { path = "../codemode-schema" }
+codemode-tsgen = { path = "../codemode-tsgen" }
+serde_json = { workspace = true }

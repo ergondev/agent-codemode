@@ -1,0 +1,178 @@
+use clap::{Parser, Subcommand};
+use codemode_mcp::{FixtureDispatcher, McpServer};
+use codemode_runtime::{CodemodeRuntime, ExecutionLimits};
+use codemode_schema::Catalog;
+use codemode_tsgen::{TsGenOptions, generate_declarations};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufReader};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "agent-codemode",
+    version,
+    about = "Rust Code Mode runtime and typed TypeScript MCP binding generator"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Generate TypeScript (.d.ts) bindings from a JSON MCP catalog file.
+    GenTypes {
+        /// Path to the JSON MCP catalog file.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Optional output path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Filter to specific MCP server names.
+        #[arg(long = "server")]
+        servers: Vec<String>,
+    },
+    /// Execute a TypeScript or JavaScript snippet inside the sandboxed runtime.
+    Run {
+        /// Path to the JSON MCP catalog file.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Optional JSON map of fixture tool responses ("server.tool": <json>).
+        #[arg(long)]
+        fixtures: Option<PathBuf>,
+        /// Inline TypeScript or JavaScript snippet.
+        #[arg(long, conflicts_with = "file")]
+        code: Option<String>,
+        /// Path to a TypeScript or JavaScript snippet file.
+        #[arg(long, conflicts_with = "code")]
+        file: Option<PathBuf>,
+        /// Maximum host tool calls permitted during execution.
+        #[arg(long, default_value_t = 64)]
+        max_calls: usize,
+        /// Maximum wall-clock execution time in milliseconds.
+        #[arg(long, default_value_t = 15_000)]
+        timeout_ms: u64,
+    },
+    /// Run the stdio MCP JSON-RPC 2.0 server.
+    Serve {
+        /// Path to the JSON MCP catalog file.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Optional JSON map of fixture tool responses ("server.tool": <json>).
+        #[arg(long)]
+        fixtures: Option<PathBuf>,
+        /// Maximum host tool calls per execution.
+        #[arg(long, default_value_t = 64)]
+        max_calls: usize,
+        /// Maximum wall-clock execution time in milliseconds.
+        #[arg(long, default_value_t = 15_000)]
+        timeout_ms: u64,
+    },
+}
+
+fn load_catalog(path: &PathBuf) -> Result<Catalog, String> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid catalog JSON {}: {e}", path.display()))
+}
+
+fn load_fixtures(path: Option<&PathBuf>) -> Result<FixtureDispatcher, String> {
+    let Some(path) = path else {
+        return Ok(FixtureDispatcher::default());
+    };
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let map: BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&raw).map_err(|e| format!("invalid fixtures JSON: {e}"))?;
+    let mut parsed = BTreeMap::new();
+    for (k, v) in map {
+        let Some((server, tool)) = k.split_once('.') else {
+            return Err(format!("fixture key '{k}' must use 'server.tool' format"));
+        };
+        parsed.insert((server.to_owned(), tool.to_owned()), v);
+    }
+    Ok(FixtureDispatcher::new(parsed))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Command::GenTypes {
+            catalog,
+            out,
+            servers,
+        } => {
+            let cat = load_catalog(&catalog)?.filter_servers(&servers);
+            let dts =
+                generate_declarations(&cat, &TsGenOptions::default()).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                fs::write(&out_path, dts)
+                    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            } else {
+                print!("{dts}");
+            }
+            Ok(())
+        }
+        Command::Run {
+            catalog,
+            fixtures,
+            code,
+            file,
+            max_calls,
+            timeout_ms,
+        } => {
+            let cat = load_catalog(&catalog)?;
+            let dispatcher = Arc::new(load_fixtures(fixtures.as_ref())?);
+            let snippet = match (code, file) {
+                (Some(c), None) => c,
+                (None, Some(f)) => fs::read_to_string(&f)
+                    .map_err(|e| format!("failed to read {}: {e}", f.display()))?,
+                _ => return Err("provide either --code or --file".to_owned()),
+            };
+            let limits = ExecutionLimits {
+                max_tool_calls: max_calls,
+                max_wall_time_ms: timeout_ms,
+                ..ExecutionLimits::default()
+            };
+            let runtime =
+                CodemodeRuntime::new(cat, dispatcher, limits).map_err(|e| e.to_string())?;
+            let output = runtime.execute(&snippet).map_err(|e| e.to_string())?;
+            let json_out = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
+            println!("{json_out}");
+            Ok(())
+        }
+        Command::Serve {
+            catalog,
+            fixtures,
+            max_calls,
+            timeout_ms,
+        } => {
+            let cat = load_catalog(&catalog)?;
+            let dispatcher = Arc::new(load_fixtures(fixtures.as_ref())?);
+            let limits = ExecutionLimits {
+                max_tool_calls: max_calls,
+                max_wall_time_ms: timeout_ms,
+                ..ExecutionLimits::default()
+            };
+            let server = McpServer::new(cat, dispatcher, limits);
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            server
+                .serve_stdio(BufReader::new(stdin.lock()), stdout.lock())
+                .map_err(|e| e.to_string())
+        }
+    }
+}
