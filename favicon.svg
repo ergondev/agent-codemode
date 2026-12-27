@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img">
+  <title>Agent Codemode</title>
+  <defs>
+    <linearGradient id="acm-left" x1="14" y1="20" x2="48" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="acm-right" x1="80" y1="20" x2="114" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#D946EF"/>
+    </linearGradient>
+    <linearGradient id="acm-core" x1="40" y1="48" x2="88" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="55%" stop-color="#06B6D4"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <!-- Geometric PCB curly braces -->
+  <path d="M 44 24 H 34 L 26 32 V 54 L 14 64 L 26 74 V 96 L 34 104 H 44" stroke="url(#acm-left)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 84 24 H 94 L 102 32 V 54 L 114 64 L 102 74 V 96 L 94 104 H 84" stroke="url(#acm-right)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Terminal dots at brace ends -->
+  <circle cx="47" cy="24" r="6" fill="#14B8A6"/>
+  <circle cx="47" cy="104" r="6" fill="#0EA5E9"/>
+  <circle cx="81" cy="24" r="6" fill="#6366F1"/>
+  <circle cx="81" cy="104" r="6" fill="#D946EF"/>
+  <!-- Crisp >_ bash prompt core -->
+  <path d="M 42 50 L 60 64 L 42 78" stroke="url(#acm-core)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="64" y="72" width="22" height="8.5" rx="4.25" fill="#67E8F9"/>
+</svg>
