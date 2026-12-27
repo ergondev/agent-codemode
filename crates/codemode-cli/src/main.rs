@@ -1,9 +1,11 @@
 use clap::{Parser, Subcommand};
 use codemode_mcp::{FixtureDispatcher, McpServer};
-use codemode_runtime::{CodemodeRuntime, ExecutionLimits};
+use codemode_runtime::ExecutionLimits;
+use codemode_runtime::subprocess::{SubprocessExecutor, run_worker_stdio};
 use codemode_schema::Catalog;
 use codemode_tsgen::{TsGenOptions, generate_declarations};
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
@@ -35,7 +37,7 @@ enum Command {
         #[arg(long = "server")]
         servers: Vec<String>,
     },
-    /// Execute a TypeScript or JavaScript snippet inside the sandboxed runtime.
+    /// Execute a TypeScript or JavaScript snippet inside an isolated sandbox worker.
     Run {
         /// Path to the JSON MCP catalog file.
         #[arg(long)]
@@ -55,6 +57,9 @@ enum Command {
         /// Maximum wall-clock execution time in milliseconds.
         #[arg(long, default_value_t = 15_000)]
         timeout_ms: u64,
+        /// Virtual memory limit (MiB) for the sandbox worker (`0` disables RLIMIT_AS).
+        #[arg(long, default_value_t = 512)]
+        max_memory_mib: u64,
     },
     /// Run the stdio MCP JSON-RPC 2.0 server.
     Serve {
@@ -70,7 +75,13 @@ enum Command {
         /// Maximum wall-clock execution time in milliseconds.
         #[arg(long, default_value_t = 15_000)]
         timeout_ms: u64,
+        /// Virtual memory limit (MiB) per sandbox worker (`0` disables RLIMIT_AS).
+        #[arg(long, default_value_t = 512)]
+        max_memory_mib: u64,
     },
+    /// Internal isolated sandbox worker invoked by `run` and `serve`.
+    #[command(name = "__worker", hide = true)]
+    Worker,
 }
 
 fn load_catalog(path: &PathBuf) -> Result<Catalog, String> {
@@ -97,6 +108,12 @@ fn load_fixtures(path: Option<&PathBuf>) -> Result<FixtureDispatcher, String> {
     Ok(FixtureDispatcher::new(parsed))
 }
 
+fn current_executor() -> Result<SubprocessExecutor, String> {
+    let exe = env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable for sandbox worker: {e}"))?;
+    Ok(SubprocessExecutor::new(exe))
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -110,6 +127,7 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::Worker => run_worker_stdio(),
         Command::GenTypes {
             catalog,
             out,
@@ -133,9 +151,11 @@ fn run(cli: Cli) -> Result<(), String> {
             file,
             max_calls,
             timeout_ms,
+            max_memory_mib,
         } => {
             let cat = load_catalog(&catalog)?;
-            let dispatcher = Arc::new(load_fixtures(fixtures.as_ref())?);
+            let dispatcher: Arc<dyn codemode_runtime::ToolDispatcher> =
+                Arc::new(load_fixtures(fixtures.as_ref())?);
             let snippet = match (code, file) {
                 (Some(c), None) => c,
                 (None, Some(f)) => fs::read_to_string(&f)
@@ -145,11 +165,13 @@ fn run(cli: Cli) -> Result<(), String> {
             let limits = ExecutionLimits {
                 max_tool_calls: max_calls,
                 max_wall_time_ms: timeout_ms,
+                max_memory_bytes: max_memory_mib.saturating_mul(1024 * 1024),
                 ..ExecutionLimits::default()
             };
-            let runtime =
-                CodemodeRuntime::new(cat, dispatcher, limits).map_err(|e| e.to_string())?;
-            let output = runtime.execute(&snippet).map_err(|e| e.to_string())?;
+            let executor = current_executor()?;
+            let output = executor
+                .execute(&cat, &dispatcher, &limits, &snippet)
+                .map_err(|e| e.to_string())?;
             let json_out = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
             println!("{json_out}");
             Ok(())
@@ -159,15 +181,18 @@ fn run(cli: Cli) -> Result<(), String> {
             fixtures,
             max_calls,
             timeout_ms,
+            max_memory_mib,
         } => {
             let cat = load_catalog(&catalog)?;
             let dispatcher = Arc::new(load_fixtures(fixtures.as_ref())?);
             let limits = ExecutionLimits {
                 max_tool_calls: max_calls,
                 max_wall_time_ms: timeout_ms,
+                max_memory_bytes: max_memory_mib.saturating_mul(1024 * 1024),
                 ..ExecutionLimits::default()
             };
-            let server = McpServer::new(cat, dispatcher, limits);
+            let executor = current_executor()?;
+            let server = McpServer::new(cat, dispatcher, limits).with_subprocess_executor(executor);
             let stdin = io::stdin();
             let stdout = io::stdout();
             server

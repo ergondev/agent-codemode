@@ -63,7 +63,7 @@ jobs:
             exit 0
           fi
 
-          if echo "${changed}" | grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)'; then
+          if echo "${changed}" | grep -Eq '^(crates/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.cargo/|\.?clippy\.toml$|\.github/workflows/ci\.yml$)'; then
             echo "rust=true" >> "${GITHUB_OUTPUT}"
           else
             echo "rust=false" >> "${GITHUB_OUTPUT}"
@@ -84,13 +84,15 @@ jobs:
           persist-credentials: false
 
       - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@82a92a6e8fbeee089604da2575dc567ae9ddeaab # v2.8.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace --locked

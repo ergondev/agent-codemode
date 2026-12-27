@@ -2,7 +2,9 @@
 name = "codemode-tsgen"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 description = "Deterministic TypeScript binding generator for MCP tool schemas"
 

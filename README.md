@@ -23,8 +23,9 @@ Rust Code Mode runtime and typed TypeScript MCP binding generator for the [Agent
 
 ## Security Model
 
-- Default-deny sandbox: no `fs`, `process`, `env`, `fetch`, `require`, or module loader globals.
-- Strict resource caps per execution: loop iteration cap, recursion depth cap, wall-clock timeout, maximum tool-call count, console entry cap, and output byte limit.
+- Default-deny sandbox: `IdleModuleLoader` blocks `import()` of host files, and no `fs`, `process`, `env`, `fetch`, or `require` globals exist.
+- Process-isolated execution: `run` and `serve` execute each snippet in a fresh, killable child worker (`__worker`) with cleared environment, Unix `RLIMIT_AS` memory cap, and hard wall-clock deadline.
+- Strict resource caps per execution: pre-parse source size and nesting limits, loop iteration cap, recursion depth cap, wall-clock timeout, maximum tool-call count, console entry and byte caps, cycle-safe JSON serialisation, and total output byte limit.
 - Workspace-wide `unsafe_code = "forbid"`, `clippy::all = "deny"`, `clippy::unwrap_used = "deny"`, and `clippy::expect_used = "deny"`.
 
 See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the full architecture record.

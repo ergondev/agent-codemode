@@ -1,7 +1,8 @@
+use codemode_runtime::subprocess::SubprocessExecutor;
 use codemode_runtime::{CodemodeRuntime, DispatchError, ExecutionLimits, ToolDispatcher};
 use codemode_schema::{Catalog, ToolCallRequest, ToolCallResponse};
 use codemode_tsgen::{TsGenOptions, generate_declarations};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -9,6 +10,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+/// Default maximum byte length of a single JSON-RPC stdio line (4 MiB).
+pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Errors returned by the stdio MCP server loop.
 #[derive(Debug, Error)]
@@ -19,14 +22,14 @@ pub enum McpError {
     Json(#[from] serde_json::Error),
 }
 
-/// JSON-RPC 2.0 request envelope.
-#[derive(Debug, Deserialize)]
+/// Validated JSON-RPC 2.0 request envelope.
+#[derive(Debug)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
+    /// `None` means the `id` field was omitted (notification).
+    /// `Some(Value::Null)` means `"id": null` was explicitly sent and requires a response.
     pub id: Option<Value>,
     pub method: String,
-    #[serde(default)]
     pub params: Value,
 }
 
@@ -83,6 +86,8 @@ pub struct McpServer {
     catalog: Catalog,
     dispatcher: Arc<dyn ToolDispatcher>,
     max_limits: ExecutionLimits,
+    subprocess: Option<SubprocessExecutor>,
+    max_line_bytes: usize,
 }
 
 impl McpServer {
@@ -96,42 +101,72 @@ impl McpServer {
             catalog,
             dispatcher,
             max_limits,
+            subprocess: None,
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
         }
     }
 
+    /// Configures a subprocess executor so each `codemode_execute` call runs in
+    /// an isolated, killable, memory-limited child process.
+    #[must_use]
+    pub fn with_subprocess_executor(mut self, executor: SubprocessExecutor) -> Self {
+        self.subprocess = Some(executor);
+        self
+    }
+
+    /// Overrides the maximum accepted stdio JSON-RPC line length in bytes.
+    #[must_use]
+    pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes;
+        self
+    }
+
     /// Runs the line-delimited JSON-RPC stdio loop until EOF.
+    ///
+    /// Lines exceeding `max_line_bytes` or containing invalid UTF-8 produce a
+    /// JSON-RPC `-32700` parse error without terminating the server loop.
     pub fn serve_stdio<R: BufRead, W: Write>(
         &self,
         mut reader: R,
         mut writer: W,
     ) -> Result<(), McpError> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            let read = reader.read_line(&mut line)?;
-            if read == 0 {
-                break;
-            }
+            let line = match read_bounded_line(&mut reader, self.max_line_bytes)? {
+                LineRead::Eof => break,
+                LineRead::TooLong => {
+                    let resp = error_response(
+                        Value::Null,
+                        -32700,
+                        format!(
+                            "parse error: request line exceeds limit of {} bytes",
+                            self.max_line_bytes
+                        ),
+                    );
+                    write_response(&mut writer, &resp)?;
+                    continue;
+                }
+                LineRead::InvalidUtf8 => {
+                    let resp = error_response(
+                        Value::Null,
+                        -32700,
+                        "parse error: request is not valid UTF-8",
+                    );
+                    write_response(&mut writer, &resp)?;
+                    continue;
+                }
+                LineRead::Line(s) => s,
+            };
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
+            let response = match parse_jsonrpc_request(trimmed) {
                 Ok(req) => self.handle_request(req),
-                Err(err) => Some(JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("parse error: {err}"),
-                    }),
-                }),
+                Err(resp) => Some(resp),
             };
             if let Some(resp) = response {
-                let encoded = serde_json::to_string(&resp)?;
-                writeln!(writer, "{encoded}")?;
-                writer.flush()?;
+                write_response(&mut writer, &resp)?;
             }
         }
         Ok(())
@@ -228,16 +263,20 @@ impl McpServer {
                     limits.max_wall_time_ms = req_ms.min(self.max_limits.max_wall_time_ms);
                 }
 
-                let runtime = match CodemodeRuntime::new(
-                    self.catalog.clone(),
-                    Arc::clone(&self.dispatcher),
-                    limits,
-                ) {
-                    Ok(rt) => rt,
-                    Err(err) => return tool_text_err(id, err.to_string()),
+                let exec_result = if let Some(executor) = &self.subprocess {
+                    executor.execute(&self.catalog, &self.dispatcher, &limits, code)
+                } else {
+                    match CodemodeRuntime::new(
+                        self.catalog.clone(),
+                        Arc::clone(&self.dispatcher),
+                        limits,
+                    ) {
+                        Ok(rt) => rt.execute(code),
+                        Err(err) => Err(err),
+                    }
                 };
 
-                match runtime.execute(code) {
+                match exec_result {
                     Ok(output) => match serde_json::to_value(output) {
                         Ok(val) => tool_text_ok(id, &val),
                         Err(err) => tool_text_err(id, err.to_string()),
@@ -248,6 +287,125 @@ impl McpServer {
             unknown => error_response(id, -32602, format!("unknown tool '{unknown}'")),
         }
     }
+}
+
+enum LineRead {
+    Eof,
+    TooLong,
+    InvalidUtf8,
+    Line(String),
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<LineRead, std::io::Error> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if overflow {
+                return Ok(LineRead::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            break;
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflow && buf.len().saturating_add(newline_pos) <= max_bytes {
+                buf.extend_from_slice(&available[..newline_pos]);
+            } else {
+                overflow = true;
+            }
+            reader.consume(newline_pos + 1);
+            if overflow {
+                return Ok(LineRead::TooLong);
+            }
+            break;
+        }
+
+        let len = available.len();
+        if !overflow && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(available);
+        } else {
+            overflow = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(LineRead::Line(s)),
+        Err(_) => Ok(LineRead::InvalidUtf8),
+    }
+}
+
+fn parse_jsonrpc_request(raw: &str) -> Result<JsonRpcRequest, JsonRpcResponse> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|err| error_response(Value::Null, -32700, format!("parse error: {err}")))?;
+    let Some(obj) = val.as_object() else {
+        return Err(error_response(
+            Value::Null,
+            -32600,
+            "invalid request: JSON-RPC message must be an object",
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => None,
+        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(v.clone()),
+        Some(_) => {
+            return Err(error_response(
+                Value::Null,
+                -32600,
+                "invalid request: 'id' must be a string, number, or null",
+            ));
+        }
+    };
+
+    let Some(jsonrpc) = obj.get("jsonrpc").and_then(Value::as_str) else {
+        return Err(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: missing string field 'jsonrpc'",
+        ));
+    };
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Err(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: missing string field 'method'",
+        ));
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    if !matches!(params, Value::Null | Value::Object(_) | Value::Array(_)) {
+        return Err(error_response(
+            id.unwrap_or(Value::Null),
+            -32600,
+            "invalid request: 'params' must be an object or array",
+        ));
+    }
+
+    Ok(JsonRpcRequest {
+        jsonrpc: jsonrpc.to_owned(),
+        id,
+        method: method.to_owned(),
+        params,
+    })
+}
+
+fn write_response<W: Write>(writer: &mut W, resp: &JsonRpcResponse) -> Result<(), McpError> {
+    let encoded = serde_json::to_string(resp)?;
+    writeln!(writer, "{encoded}")?;
+    writer.flush()?;
+    Ok(())
 }
 
 fn tool_definitions() -> Value {
@@ -393,5 +551,42 @@ mod tests {
         assert!(lines[0].contains("agent-codemode"));
         assert!(lines[1].contains("DemoPingInput"));
         assert!(lines[2].contains("\"pong\":true"));
+    }
+
+    #[test]
+    fn survives_oversized_lines_invalid_utf8_and_strict_jsonrpc_validation() {
+        let server = test_server().with_max_line_bytes(128);
+        let mut raw = Vec::new();
+        // 1. Oversized line (>128 bytes)
+        raw.extend_from_slice(&vec![b'x'; 512]);
+        raw.push(b'\n');
+        // 2. Invalid UTF-8
+        raw.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        // 3. Array request (rejected as -32600)
+        raw.extend_from_slice(b"[\"2.0\",7,\"ping\",{}]\n");
+        // 4. Object id (rejected as -32600)
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}\n");
+        // 5. Explicit id: null gets a response
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}\n");
+        // 6. Valid ping still works after all errors
+        raw.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n");
+
+        let mut out = Vec::new();
+        server
+            .serve_stdio(Cursor::new(raw), &mut out)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+
+        let text = String::from_utf8(out).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].contains("-32700"));
+        assert!(lines[1].contains("-32700"));
+        assert!(lines[2].contains("-32600"));
+        assert!(lines[3].contains("-32600"));
+        assert!(lines[4].contains("\"id\":null"));
+        assert!(lines[4].contains("\"result\":{}"));
+        assert!(lines[5].contains("\"id\":9"));
+        assert!(lines[5].contains("\"result\":{}"));
     }
 }

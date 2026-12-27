@@ -2,7 +2,9 @@
 name = "codemode-mcp"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 description = "Stdio MCP server and upstream MCP client bridge for agent-codemode"
 

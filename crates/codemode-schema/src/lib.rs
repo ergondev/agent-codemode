@@ -193,7 +193,7 @@ impl Catalog {
 }
 
 /// Converts an arbitrary MCP server or tool name (for example `t3-code` or
-/// `cloudwarden-secrets__secret_get`) into a valid camelCase TypeScript
+/// `acme-mcp__get_status`) into a valid camelCase TypeScript
 /// identifier.
 #[must_use]
 pub fn to_ts_identifier(raw: &str) -> String {

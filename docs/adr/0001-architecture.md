@@ -22,20 +22,20 @@ Build `ergondev/agent-codemode` as a pure-Rust multi-crate workspace with zero e
    - Runs code inside an embedded pure-Rust JavaScript engine (`boa_engine`) with no filesystem, network, process, or environment bindings.
    - Enforces deterministic execution limits: wall-clock timeout, loop iteration cap, recursion depth cap, maximum tool calls per run, maximum console entries, and maximum output byte size.
    - Bridges `tools.<server>.<tool>(args)` and `callTool(server, tool, args)` through a pluggable Rust `ToolDispatcher` trait so callers can wire upstream MCP servers, policy guards (`agent-guard`), or deterministic test doubles.
-4. **`codemode-mcp`** — Stdio MCP JSON-RPC 2.0 server exposing `codemode_list_servers`, `codemode_get_bindings`, and `codemode_execute`, plus an upstream stdio MCP client bridge.
+4. **`codemode-mcp`** — Stdio MCP JSON-RPC 2.0 server exposing `codemode_list_servers`, `codemode_get_bindings`, and `codemode_execute` (backed by pluggable `ToolDispatcher` implementations, with fixture dispatch included in MVP and live upstream MCP transport planned next).
 5. **`codemode-cli`** — `agent-codemode` binary providing `gen-types`, `run`, and `serve` subcommands.
 
 ## 3. Separation of Concerns
 
 - **Momento** remains pure structured task data with no T3 styling or runtime coupling.
 - **T3 styling** stays in `ThomasMcFarlane/t3-infinity` and `ergondev/agent-surfaces`.
-- **`.ais`** remains a thin host/cluster overlay.
+- **Host/cluster configuration** remains a thin external overlay outside this crate.
 - **`agent-codemode`** owns only MCP schema introspection, typed TypeScript binding generation, and sandboxed in-process script execution.
 
 ## 4. Security Model
 
-- **Default-deny sandbox:** The embedded JS context exposes only standard ECMAScript builtins, `console` (captured in memory), `tools` (generated bindings), and `callTool`. No `fs`, `process`, `env`, `fetch`, `require`, or `import` host globals exist.
-- **Resource caps:** Every execution enforces explicit `ExecutionLimits` (loop iterations, recursion depth, wall-clock timeout, tool-call count, console entries, and serialised output size).
+- **Default-deny sandbox:** The embedded JS context uses `IdleModuleLoader` (blocking `import()` of host files) and exposes only standard ECMAScript builtins, `console` (bounded in memory), `tools` (generated bindings), and `callTool`. No `fs`, `process`, `env`, `fetch`, or `require` host globals exist.
+- **Process isolation and hard resource caps:** CLI `run` and `serve` execute every snippet inside a killable child process (`__worker`) with cleared environment, `RLIMIT_AS` memory cap on Unix, and hard wall-clock kill. Pre-parse source size/nesting checks and a cycle-safe, budget-checked JSON converter protect against parser or serialisation crashes.
 - **No `unsafe` Rust:** Workspace lints set `unsafe_code = "forbid"`, `clippy::all = "deny"`, `clippy::unwrap_used = "deny"`, and `clippy::expect_used = "deny"`.
 - **Input validation:** Tool names and server names are validated against the registered catalog before dispatch; unknown servers or tools fail closed.
 - **Public CI hygiene:** Because `ergondev/agent-codemode` is a public MIT repository, GitHub Actions runs exclusively on GitHub-hosted `ubuntu-latest` runners.
