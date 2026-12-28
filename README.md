@@ -18,8 +18,8 @@ Rust Code Mode runtime and typed TypeScript MCP binding generator for the [Agent
 | `crates/codemode-schema` | MCP server/tool catalog model, JSON Schema containers, validation, and deterministic identifier normalisation. |
 | `crates/codemode-tsgen` | Deterministic JSON Schema to TypeScript `.d.ts` declaration generator. |
 | `crates/codemode-runtime` | In-process TypeScript type stripper (`oxc`) and sandboxed JS execution engine (`boa_engine`) with `ToolDispatcher` host bridge and resource budgets. |
-| `crates/codemode-mcp` | Stdio MCP JSON-RPC 2.0 server (`codemode_list_servers`, `codemode_get_bindings`, `codemode_execute`). |
-| `crates/codemode-cli` | `agent-codemode` CLI binary (`gen-types`, `run`, `serve`). |
+| `crates/codemode-mcp` | Stdio MCP JSON-RPC 2.0 server (`codemode_list_servers`, `codemode_get_bindings`, `codemode_execute`) and live stdio upstream MCP client bridge (`StdioMcpClient`, `UpstreamMcpDispatcher`). |
+| `crates/codemode-cli` | `agent-codemode` CLI binary (`introspect`, `gen-types`, `run`, `serve`). |
 
 ## Security Model
 
@@ -38,14 +38,20 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Generate TypeScript bindings from an MCP catalog JSON file
+# Introspect live stdio MCP servers into a catalog JSON file
+cargo run -p codemode-cli -- introspect --config servers.json --out catalog.json
+
+# Generate TypeScript bindings from a static catalog or live MCP config
 cargo run -p codemode-cli -- gen-types --catalog catalog.json
+cargo run -p codemode-cli -- gen-types --config servers.json
 
-# Execute a TypeScript snippet against fixture responses
+# Execute a TypeScript snippet against fixtures or live upstream MCP servers
 cargo run -p codemode-cli -- run --catalog catalog.json --fixtures fixtures.json --code 'return await tools.demo.ping({});'
+cargo run -p codemode-cli -- run --config servers.json --code 'return await tools.demo.ping({});'
 
-# Start the stdio MCP server
+# Start the stdio MCP server backed by fixtures or live upstream MCP servers
 cargo run -p codemode-cli -- serve --catalog catalog.json
+cargo run -p codemode-cli -- serve --config servers.json
 ```
 
 ## License

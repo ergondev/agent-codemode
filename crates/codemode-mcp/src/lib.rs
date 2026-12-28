@@ -1,3 +1,5 @@
+pub mod upstream;
+
 use codemode_runtime::subprocess::SubprocessExecutor;
 use codemode_runtime::{CodemodeRuntime, DispatchError, ExecutionLimits, ToolDispatcher};
 use codemode_schema::{Catalog, ToolCallRequest, ToolCallResponse};
@@ -9,7 +11,7 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use thiserror::Error;
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+pub(crate) const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Default maximum byte length of a single JSON-RPC stdio line (4 MiB).
 pub const DEFAULT_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -289,14 +291,14 @@ impl McpServer {
     }
 }
 
-enum LineRead {
+pub(crate) enum LineRead {
     Eof,
     TooLong,
     InvalidUtf8,
     Line(String),
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<LineRead, std::io::Error> {

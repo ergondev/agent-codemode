@@ -199,17 +199,36 @@ impl SubprocessExecutor {
                     tool,
                     arguments,
                 } => {
-                    let host_msg = match dispatcher.call(ToolCallRequest {
-                        server,
-                        tool,
-                        arguments,
-                    }) {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(RuntimeError::Timeout {
+                            limit_ms: limits.max_wall_time_ms,
+                        });
+                    }
+                    let call_remaining = deadline.saturating_duration_since(now);
+                    let host_msg = match dispatcher.call_with_deadline(
+                        ToolCallRequest {
+                            server,
+                            tool,
+                            arguments,
+                        },
+                        Some(call_remaining),
+                    ) {
                         Ok(resp) => HostMessage::ToolResult {
                             ok: true,
                             content: resp.content,
                             is_error: resp.is_error,
                             error: None,
                         },
+                        Err(DispatchError::Timeout { .. }) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(RuntimeError::Timeout {
+                                limit_ms: limits.max_wall_time_ms,
+                            });
+                        }
                         Err(err) => HostMessage::ToolResult {
                             ok: false,
                             content: Value::Null,
