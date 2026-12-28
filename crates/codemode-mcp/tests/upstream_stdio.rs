@@ -9,7 +9,7 @@ use std::time::Instant;
 
 fn mock_server_config(mode: &str, timeout_ms: Option<u64>) -> UpstreamServerConfig {
     let script = r#"
-import json, sys, time
+import json, os, sys, time
 
 mode = sys.argv[1]
 
@@ -64,19 +64,40 @@ for raw in sys.stdin:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "tools": [{
-                        "name": "slow_echo",
-                        "description": "Echo text with optional delay",
-                        "inputSchema": {
-                            "type": "object",
-                            "required": ["text"],
-                            "properties": {
-                                "text": {"type": "string"},
-                                "delayMs": {"type": "integer"}
-                            },
-                            "additionalProperties": False
+                    "tools": [
+                        {
+                            "name": "slow_echo",
+                            "description": "Echo text with optional delay",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["text"],
+                                "properties": {
+                                    "text": {"type": "string"},
+                                    "delayMs": {"type": "integer"}
+                                },
+                                "additionalProperties": False
+                            }
+                        },
+                        {
+                            "name": "ping_collision",
+                            "description": "Sends a server-initiated ping reusing the request id before replying",
+                            "inputSchema": {"type": "object", "properties": {}}
+                        },
+                        {
+                            "name": "bad_error",
+                            "description": "Returns a malformed non-object JSON-RPC error",
+                            "inputSchema": {"type": "object", "properties": {}}
+                        },
+                        {
+                            "name": "read_env",
+                            "description": "Reads an environment variable",
+                            "inputSchema": {
+                                "type": "object",
+                                "required": ["key"],
+                                "properties": {"key": {"type": "string"}}
+                            }
                         }
-                    }]
+                    ]
                 }
             }
     elif method == "tools/call":
@@ -103,6 +124,35 @@ for raw in sys.stdin:
                 "id": req_id,
                 "result": {
                     "content": [{"type": "text", "text": json.dumps({"echo": args["text"]})}],
+                    "isError": False
+                }
+            }
+        elif name == "ping_collision":
+            # Server-initiated ping reusing the client's request ID
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "ping"}) + "\n")
+            sys.stdout.flush()
+            # Read the client's ping response before sending the real tool reply
+            _ping_reply = sys.stdin.readline()
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "structuredContent": {"ok": "real-reply"},
+                    "isError": False
+                }
+            }
+        elif name == "bad_error":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": "permission denied"
+            }
+        elif name == "read_env":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "structuredContent": {"value": os.environ.get(args["key"])},
                     "isError": False
                 }
             }
@@ -135,7 +185,7 @@ for raw in sys.stdin:
         cwd: None,
         description: Some("Mock stdio MCP server".to_owned()),
         timeout_ms,
-        inherit_env: true,
+        inherit_env: false,
     }
 }
 
@@ -154,7 +204,7 @@ fn live_stdio_upstream_introspects_paginated_tools_and_executes_snippet() {
 
     assert_eq!(dispatcher.server_count(), 1);
     assert_eq!(catalog.servers.len(), 1);
-    assert_eq!(catalog.servers[0].tools.len(), 2);
+    assert_eq!(catalog.servers[0].tools.len(), 5);
     assert!(catalog.find_tool("math-srv", "add").is_some());
     assert!(catalog.find_tool("math-srv", "slow_echo").is_some());
 
@@ -179,7 +229,7 @@ fn live_stdio_upstream_introspects_paginated_tools_and_executes_snippet() {
 }
 
 #[test]
-fn hung_upstream_tool_call_respects_sandbox_deadline() {
+fn hung_upstream_tool_call_respects_deadline_and_recovers_on_next_call() {
     let mut servers = BTreeMap::new();
     servers.insert(
         "slow-srv".to_owned(),
@@ -196,7 +246,7 @@ fn hung_upstream_tool_call_respects_sandbox_deadline() {
         max_wall_time_ms: 250,
         ..ExecutionLimits::default()
     };
-    let runtime = CodemodeRuntime::new(catalog, dispatcher, limits)
+    let runtime = CodemodeRuntime::new(catalog.clone(), Arc::clone(&dispatcher), limits)
         .ok()
         .unwrap_or_else(|| unreachable!());
 
@@ -217,6 +267,154 @@ fn hung_upstream_tool_call_respects_sandbox_deadline() {
         ),
         "unexpected error: {err:?}"
     );
+
+    // H2 regression: a subsequent call on the same dispatcher must recover by respawning.
+    let runtime2 = CodemodeRuntime::new(catalog, dispatcher, ExecutionLimits::default())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let recovered = runtime2
+        .execute(r#"return await tools.slowSrv.slowEcho({ text: "back-online" });"#)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(recovered.value, json!({ "echo": "back-online" }));
+}
+
+#[test]
+fn non_reading_upstream_with_large_argument_respects_write_deadline() {
+    let script = r#"
+import json, sys, time
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": "sink", "inputSchema": {"type": "object", "properties": {"blob": {"type": "string"}}}}]}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+        # Stop reading stdin after tools/list to simulate a wedged upstream pipe.
+        time.sleep(10)
+        break
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "wedged".to_owned(),
+        UpstreamServerConfig {
+            command: "python3".to_owned(),
+            args: vec!["-u".to_owned(), "-c".to_owned(), script.to_owned()],
+            env: BTreeMap::new(),
+            cwd: None,
+            description: None,
+            timeout_ms: Some(5_000),
+            inherit_env: false,
+        },
+    );
+    let cfg = UpstreamConfig { servers };
+    let (dispatcher, catalog) = UpstreamMcpDispatcher::connect_all(&cfg)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(dispatcher);
+    let limits = ExecutionLimits {
+        max_wall_time_ms: 350,
+        ..ExecutionLimits::default()
+    };
+    let runtime = CodemodeRuntime::new(catalog, dispatcher, limits)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+    // 256 KiB argument exceeds typical 64 KiB OS pipe buffer.
+    let started = Instant::now();
+    let err = runtime
+        .execute(r#"let s = "a"; for (let i = 0; i < 18; i++) s = s + s; return await tools.wedged.sink({ blob: s });"#)
+        .err();
+    let elapsed_ms = started.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 2_000,
+        "expected wedged pipe write to respect 350ms deadline, took {elapsed_ms}ms"
+    );
+    assert!(err.is_some(), "expected timeout error on wedged pipe write");
+}
+
+#[test]
+fn server_ping_id_collision_and_malformed_error_are_handled_strictly() {
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "proto-srv".to_owned(),
+        mock_server_config("single", Some(5_000)),
+    );
+    let cfg = UpstreamConfig { servers };
+    let (dispatcher, catalog) = UpstreamMcpDispatcher::connect_all(&cfg)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(dispatcher);
+
+    // M2a: server-initiated ping reusing request ID is answered and does not spoof the tool result.
+    let runtime = CodemodeRuntime::new(
+        catalog.clone(),
+        Arc::clone(&dispatcher),
+        ExecutionLimits::default(),
+    )
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    let out = runtime
+        .execute(r#"return await tools.protoSrv.pingCollision({});"#)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(out.value, json!({ "ok": "real-reply" }));
+
+    // M2b: malformed non-object JSON-RPC error is rejected instead of returning null success.
+    let runtime2 = CodemodeRuntime::new(catalog, dispatcher, ExecutionLimits::default())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let err = runtime2
+        .execute(r#"return await tools.protoSrv.badError({});"#)
+        .err();
+    assert!(
+        err.is_some(),
+        "expected protocol error for non-object JSON-RPC error"
+    );
+}
+
+#[test]
+fn upstream_hides_unlisted_parent_env_by_default_and_passes_explicit_env() {
+    let mut cfg_srv = mock_server_config("single", Some(5_000));
+    cfg_srv
+        .env
+        .insert("EXPLICIT_TEST_VAR".to_owned(), "allowed-value".to_owned());
+
+    let mut servers = BTreeMap::new();
+    servers.insert("env-srv".to_owned(), cfg_srv);
+    let cfg = UpstreamConfig { servers };
+    let (dispatcher, catalog) = UpstreamMcpDispatcher::connect_all(&cfg)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(dispatcher);
+    let runtime = CodemodeRuntime::new(catalog, dispatcher, ExecutionLimits::default())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+    // CARGO_TARGET_DIR or RUSTUP_HOME etc. are not in DEFAULT_SAFE_ENV_KEYS,
+    // while EXPLICIT_TEST_VAR is explicitly passed via cfg.env.
+    let out = runtime
+        .execute(
+            r#"
+            const explicit = await tools.envSrv.readEnv({ key: "EXPLICIT_TEST_VAR" });
+            const hidden = await tools.envSrv.readEnv({ key: "CARGO_PKG_NAME" });
+            return { explicit: explicit.value, hidden: hidden.value };
+            "#,
+        )
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        out.value,
+        json!({ "explicit": "allowed-value", "hidden": null })
+    );
 }
 
 #[test]
@@ -231,7 +429,7 @@ fn invalid_upstream_command_returns_spawn_error() {
             cwd: None,
             description: None,
             timeout_ms: Some(1_000),
-            inherit_env: true,
+            inherit_env: false,
         },
     );
     let cfg = UpstreamConfig { servers };

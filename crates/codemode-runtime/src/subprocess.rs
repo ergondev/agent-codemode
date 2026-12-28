@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_IPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DEADLINE_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct WorkerInit {
@@ -24,6 +25,7 @@ struct WorkerInit {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WorkerMessage {
     ToolCall {
+        call_id: u64,
         server: String,
         tool: String,
         arguments: Value,
@@ -41,6 +43,7 @@ enum WorkerMessage {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum HostMessage {
     ToolResult {
+        call_id: u64,
         ok: bool,
         #[serde(default)]
         content: Value,
@@ -49,6 +52,80 @@ enum HostMessage {
         #[serde(default)]
         error: Option<String>,
     },
+}
+
+/// Dedicated bounded writer thread so pipe writes never block past the execution deadline.
+struct BoundedPipeWriter {
+    req_tx: Option<mpsc::SyncSender<String>>,
+    ack_rx: mpsc::Receiver<io::Result<()>>,
+}
+
+impl BoundedPipeWriter {
+    fn spawn<W: Write + Send + 'static>(mut writer: W) -> Self {
+        let (req_tx, req_rx) = mpsc::sync_channel::<String>(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        thread::spawn(move || {
+            while let Ok(line) = req_rx.recv() {
+                let res = writeln!(writer, "{line}").and_then(|()| writer.flush());
+                let failed = res.is_err();
+                if ack_tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx: Some(req_tx),
+            ack_rx,
+        }
+    }
+
+    fn write_line_until(
+        &mut self,
+        line: String,
+        deadline: Instant,
+        limit_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(RuntimeError::Timeout { limit_ms });
+        }
+        let Some(tx) = self.req_tx.as_ref() else {
+            return Err(RuntimeError::Sandbox(
+                "sandbox worker stdin writer is closed".to_owned(),
+            ));
+        };
+        tx.send(line).map_err(|_| {
+            RuntimeError::Sandbox("sandbox worker stdin writer exited unexpectedly".to_owned())
+        })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match self.ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(RuntimeError::Sandbox(format!(
+                "failed to write to sandbox worker stdin: {err}"
+            ))),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(RuntimeError::Timeout { limit_ms }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(RuntimeError::Sandbox(
+                "sandbox worker stdin writer disconnected".to_owned(),
+            )),
+        }
+    }
+
+    fn close(&mut self) {
+        self.req_tx.take();
+    }
+}
+
+fn kill_and_wait(child: &mut Child, writer: &mut BoundedPipeWriter) {
+    writer.close();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn compute_deadline(started_at: Instant, limit_ms: u64) -> Instant {
+    let clamped_ms = limit_ms.min(MAX_DEADLINE_MS);
+    started_at
+        .checked_add(Duration::from_millis(clamped_ms))
+        .unwrap_or(started_at + Duration::from_secs(3_600))
 }
 
 /// Executes snippets inside a fresh, killable, memory-limited child process.
@@ -85,7 +162,22 @@ impl SubprocessExecutor {
         catalog.validate()?;
 
         let started_at = Instant::now();
-        let deadline = started_at + Duration::from_millis(limits.max_wall_time_ms);
+        let deadline = compute_deadline(started_at, limits.max_wall_time_ms);
+
+        let init_payload = serde_json::to_string(&WorkerInit {
+            catalog: catalog.clone(),
+            source: source.to_owned(),
+            limits: limits.clone(),
+        })
+        .map_err(|e| RuntimeError::Serialisation(e.to_string()))?;
+
+        if init_payload.len() > MAX_IPC_LINE_BYTES {
+            return Err(RuntimeError::Sandbox(format!(
+                "worker init payload ({} bytes) exceeds IPC limit of {} bytes",
+                init_payload.len(),
+                MAX_IPC_LINE_BYTES
+            )));
+        }
 
         let mut child = Command::new(&self.worker_exe)
             .arg("__worker")
@@ -96,7 +188,7 @@ impl SubprocessExecutor {
             .spawn()
             .map_err(|e| RuntimeError::Sandbox(format!("failed to spawn sandbox worker: {e}")))?;
 
-        let mut child_stdin = child.stdin.take().ok_or_else(|| {
+        let child_stdin = child.stdin.take().ok_or_else(|| {
             let _ = child.kill();
             let _ = child.wait();
             RuntimeError::Sandbox("sandbox worker stdin pipe unavailable".to_owned())
@@ -107,27 +199,9 @@ impl SubprocessExecutor {
             RuntimeError::Sandbox("sandbox worker stdout pipe unavailable".to_owned())
         })?;
 
-        let init_payload = serde_json::to_string(&WorkerInit {
-            catalog: catalog.clone(),
-            source: source.to_owned(),
-            limits: limits.clone(),
-        })
-        .map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            RuntimeError::Serialisation(e.to_string())
-        })?;
+        let mut writer = BoundedPipeWriter::spawn(child_stdin);
 
-        if let Err(err) = writeln!(child_stdin, "{init_payload}").and_then(|()| child_stdin.flush())
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(RuntimeError::Sandbox(format!(
-                "failed to send init payload to sandbox worker: {err}"
-            )));
-        }
-
-        let (tx, rx) = mpsc::channel::<Result<Option<String>, io::Error>>();
+        let (tx, rx) = mpsc::sync_channel::<Result<Option<String>, io::Error>>(8);
         thread::spawn(move || {
             let mut reader = BufReader::new(child_stdout);
             loop {
@@ -149,11 +223,15 @@ impl SubprocessExecutor {
             }
         });
 
+        if let Err(err) = writer.write_line_until(init_payload, deadline, limits.max_wall_time_ms) {
+            kill_and_wait(&mut child, &mut writer);
+            return Err(err);
+        }
+
         loop {
             let now = Instant::now();
             if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_wait(&mut child, &mut writer);
                 return Err(RuntimeError::Timeout {
                     limit_ms: limits.max_wall_time_ms,
                 });
@@ -163,6 +241,7 @@ impl SubprocessExecutor {
             let line = match rx.recv_timeout(remaining) {
                 Ok(Ok(Some(line))) => line,
                 Ok(Ok(None)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    writer.close();
                     let status = child.wait().ok();
                     return Err(RuntimeError::Sandbox(format!(
                         "sandbox worker terminated unexpectedly ({})",
@@ -172,15 +251,13 @@ impl SubprocessExecutor {
                     )));
                 }
                 Ok(Err(err)) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_wait(&mut child, &mut writer);
                     return Err(RuntimeError::Sandbox(format!(
                         "sandbox worker IPC read error: {err}"
                     )));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_and_wait(&mut child, &mut writer);
                     return Err(RuntimeError::Timeout {
                         limit_ms: limits.max_wall_time_ms,
                     });
@@ -188,21 +265,20 @@ impl SubprocessExecutor {
             };
 
             let msg: WorkerMessage = serde_json::from_str(&line).map_err(|e| {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_wait(&mut child, &mut writer);
                 RuntimeError::Sandbox(format!("invalid message from sandbox worker: {e}"))
             })?;
 
             match msg {
                 WorkerMessage::ToolCall {
+                    call_id,
                     server,
                     tool,
                     arguments,
                 } => {
                     let now = Instant::now();
                     if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_and_wait(&mut child, &mut writer);
                         return Err(RuntimeError::Timeout {
                             limit_ms: limits.max_wall_time_ms,
                         });
@@ -217,19 +293,20 @@ impl SubprocessExecutor {
                         Some(call_remaining),
                     ) {
                         Ok(resp) => HostMessage::ToolResult {
+                            call_id,
                             ok: true,
                             content: resp.content,
                             is_error: resp.is_error,
                             error: None,
                         },
                         Err(DispatchError::Timeout { .. }) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
+                            kill_and_wait(&mut child, &mut writer);
                             return Err(RuntimeError::Timeout {
                                 limit_ms: limits.max_wall_time_ms,
                             });
                         }
                         Err(err) => HostMessage::ToolResult {
+                            call_id,
                             ok: false,
                             content: Value::Null,
                             is_error: true,
@@ -237,31 +314,54 @@ impl SubprocessExecutor {
                         },
                     };
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_and_wait(&mut child, &mut writer);
                         return Err(RuntimeError::Timeout {
                             limit_ms: limits.max_wall_time_ms,
                         });
                     }
-                    let encoded = serde_json::to_string(&host_msg)
-                        .map_err(|e| RuntimeError::Serialisation(e.to_string()))?;
+
+                    let mut encoded = match serde_json::to_string(&host_msg) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            kill_and_wait(&mut child, &mut writer);
+                            return Err(RuntimeError::Serialisation(e.to_string()));
+                        }
+                    };
+                    if encoded.len() > MAX_IPC_LINE_BYTES {
+                        let fallback = HostMessage::ToolResult {
+                            call_id,
+                            ok: false,
+                            content: Value::Null,
+                            is_error: true,
+                            error: Some(format!(
+                                "tool response ({} bytes) exceeds IPC limit of {} bytes",
+                                encoded.len(),
+                                MAX_IPC_LINE_BYTES
+                            )),
+                        };
+                        encoded = match serde_json::to_string(&fallback) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                kill_and_wait(&mut child, &mut writer);
+                                return Err(RuntimeError::Serialisation(e.to_string()));
+                            }
+                        };
+                    }
+
                     if let Err(err) =
-                        writeln!(child_stdin, "{encoded}").and_then(|()| child_stdin.flush())
+                        writer.write_line_until(encoded, deadline, limits.max_wall_time_ms)
                     {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(RuntimeError::Sandbox(format!(
-                            "failed to send tool result to sandbox worker: {err}"
-                        )));
+                        kill_and_wait(&mut child, &mut writer);
+                        return Err(err);
                     }
                 }
                 WorkerMessage::Done { output } => {
-                    drop(child_stdin);
+                    writer.close();
                     let _ = child.wait();
                     return Ok(output);
                 }
                 WorkerMessage::Error { kind, message } => {
-                    drop(child_stdin);
+                    writer.close();
                     let _ = child.wait();
                     return Err(map_worker_error(&kind, message, limits));
                 }
@@ -285,47 +385,86 @@ fn map_worker_error(kind: &str, message: String, limits: &ExecutionLimits) -> Ru
     }
 }
 
+struct PipeState {
+    reader: BufReader<io::Stdin>,
+    stdout: io::Stdout,
+    next_call_id: u64,
+    desynced: bool,
+}
+
 struct PipeDispatcher {
-    stdin: Mutex<BufReader<io::Stdin>>,
-    stdout: Mutex<io::Stdout>,
+    state: Mutex<PipeState>,
 }
 
 impl ToolDispatcher for PipeDispatcher {
     fn call(&self, request: ToolCallRequest) -> Result<ToolCallResponse, DispatchError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DispatchError::Transport("worker IPC lock poisoned".to_owned()))?;
+        if guard.desynced {
+            return Err(DispatchError::Transport(
+                "worker IPC stream is closed after a framing error".to_owned(),
+            ));
+        }
+
+        let call_id = guard.next_call_id;
+        guard.next_call_id = guard.next_call_id.saturating_add(1);
+
         let msg = WorkerMessage::ToolCall {
+            call_id,
             server: request.server,
             tool: request.tool,
             arguments: request.arguments,
         };
         let encoded =
             serde_json::to_string(&msg).map_err(|e| DispatchError::Transport(e.to_string()))?;
-
-        {
-            let mut out = self
-                .stdout
-                .lock()
-                .map_err(|_| DispatchError::Transport("worker stdout lock poisoned".to_owned()))?;
-            writeln!(out, "{encoded}").map_err(|e| DispatchError::Transport(e.to_string()))?;
-            out.flush()
-                .map_err(|e| DispatchError::Transport(e.to_string()))?;
+        if encoded.len() > MAX_IPC_LINE_BYTES {
+            return Err(DispatchError::Transport(format!(
+                "tool call arguments ({} bytes) exceed IPC limit of {} bytes",
+                encoded.len(),
+                MAX_IPC_LINE_BYTES
+            )));
         }
 
-        let reply_line = {
-            let mut reader = self
-                .stdin
-                .lock()
-                .map_err(|_| DispatchError::Transport("worker stdin lock poisoned".to_owned()))?;
-            read_bounded_ipc_line(&mut *reader, MAX_IPC_LINE_BYTES)
-                .map_err(|e| DispatchError::Transport(e.to_string()))?
-                .ok_or_else(|| {
-                    DispatchError::Transport("host closed pipe during tool call".to_owned())
-                })?
+        if let Err(err) = writeln!(guard.stdout, "{encoded}").and_then(|()| guard.stdout.flush()) {
+            guard.desynced = true;
+            return Err(DispatchError::Transport(err.to_string()));
+        }
+
+        let reply_line = match read_bounded_ipc_line(&mut guard.reader, MAX_IPC_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                guard.desynced = true;
+                return Err(DispatchError::Transport(
+                    "host closed pipe during tool call".to_owned(),
+                ));
+            }
+            Err(err) => {
+                guard.desynced = true;
+                return Err(DispatchError::Transport(err.to_string()));
+            }
         };
 
-        let host_msg: HostMessage = serde_json::from_str(&reply_line)
-            .map_err(|e| DispatchError::Transport(format!("invalid host response: {e}")))?;
+        let host_msg: HostMessage = match serde_json::from_str(&reply_line) {
+            Ok(msg) => msg,
+            Err(err) => {
+                guard.desynced = true;
+                return Err(DispatchError::Transport(format!(
+                    "invalid host response: {err}"
+                )));
+            }
+        };
 
         match host_msg {
+            HostMessage::ToolResult {
+                call_id: reply_id, ..
+            } if reply_id != call_id => {
+                guard.desynced = true;
+                Err(DispatchError::Transport(format!(
+                    "IPC call_id mismatch: expected {call_id}, got {reply_id}"
+                )))
+            }
             HostMessage::ToolResult {
                 ok: true,
                 content,
@@ -356,8 +495,12 @@ pub fn run_worker_stdio() -> Result<(), String> {
     apply_memory_limit(init.limits.max_memory_bytes)?;
 
     let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(PipeDispatcher {
-        stdin: Mutex::new(reader),
-        stdout: Mutex::new(io::stdout()),
+        state: Mutex::new(PipeState {
+            reader,
+            stdout: io::stdout(),
+            next_call_id: 1,
+            desynced: false,
+        }),
     });
 
     let msg = match CodemodeRuntime::new(init.catalog, dispatcher, init.limits) {
@@ -411,34 +554,43 @@ fn read_bounded_ipc_line<R: BufRead>(
     max_bytes: usize,
 ) -> Result<Option<String>, io::Error> {
     let mut buf = Vec::new();
+    let mut overflow = false;
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
+            if overflow {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPC line exceeds maximum length",
+                ));
+            }
             if buf.is_empty() {
                 return Ok(None);
             }
             break;
         }
         if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(newline_pos) > max_bytes {
-                reader.consume(newline_pos + 1);
+            if !overflow && buf.len().saturating_add(newline_pos) <= max_bytes {
+                buf.extend_from_slice(&available[..newline_pos]);
+            } else {
+                overflow = true;
+            }
+            reader.consume(newline_pos + 1);
+            if overflow {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "IPC line exceeds maximum length",
                 ));
             }
-            buf.extend_from_slice(&available[..newline_pos]);
-            reader.consume(newline_pos + 1);
             break;
         }
         let len = available.len();
-        if buf.len().saturating_add(len) > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "IPC line exceeds maximum length",
-            ));
+        if !overflow && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(available);
+        } else {
+            overflow = true;
+            buf.clear();
         }
-        buf.extend_from_slice(available);
         reader.consume(len);
     }
 

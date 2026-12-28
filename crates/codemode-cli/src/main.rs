@@ -176,11 +176,12 @@ fn run(cli: Cli) -> Result<(), String> {
             out,
             servers,
         } => {
-            let cfg = UpstreamConfig::from_file(&config).map_err(|e| e.to_string())?;
+            let cfg = UpstreamConfig::from_file(&config)
+                .map_err(|e| e.to_string())?
+                .filter_servers(&servers);
             let (_dispatcher, cat) =
                 UpstreamMcpDispatcher::connect_all(&cfg).map_err(|e| e.to_string())?;
-            let filtered = cat.filter_servers(&servers);
-            let encoded = serde_json::to_string_pretty(&filtered).map_err(|e| e.to_string())?;
+            let encoded = serde_json::to_string_pretty(&cat).map_err(|e| e.to_string())?;
             if let Some(out_path) = out {
                 fs::write(&out_path, format!("{encoded}\n"))
                     .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
@@ -196,16 +197,17 @@ fn run(cli: Cli) -> Result<(), String> {
             servers,
         } => {
             let cat = match (catalog, config) {
-                (Some(cat_path), None) => load_catalog(&cat_path)?,
+                (Some(cat_path), None) => load_catalog(&cat_path)?.filter_servers(&servers),
                 (None, Some(cfg_path)) => {
-                    let cfg = UpstreamConfig::from_file(&cfg_path).map_err(|e| e.to_string())?;
+                    let cfg = UpstreamConfig::from_file(&cfg_path)
+                        .map_err(|e| e.to_string())?
+                        .filter_servers(&servers);
                     let (_dispatcher, cat) =
                         UpstreamMcpDispatcher::connect_all(&cfg).map_err(|e| e.to_string())?;
                     cat
                 }
                 _ => return Err("provide either --catalog or --config".to_owned()),
-            }
-            .filter_servers(&servers);
+            };
             let dts =
                 generate_declarations(&cat, &TsGenOptions::default()).map_err(|e| e.to_string())?;
             if let Some(out_path) = out {

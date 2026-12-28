@@ -6,10 +6,11 @@ use codemode_schema::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,8 +18,19 @@ use thiserror::Error;
 
 /// Default per-request timeout for upstream MCP stdio calls (15 seconds).
 pub const DEFAULT_UPSTREAM_TIMEOUT_MS: u64 = 15_000;
+const MAX_DEADLINE_MS: u64 = 24 * 60 * 60 * 1_000;
 const MAX_TOOLS_LIST_PAGES: usize = 64;
 const MAX_SKIPPED_MESSAGES: usize = 1024;
+/// Bounded stdout queue depth so an idle or flooding upstream applies backpressure.
+const STDOUT_QUEUE_CAPACITY: usize = 16;
+/// Maximum tools accepted from a single upstream MCP server during introspection.
+pub const MAX_TOOLS_PER_SERVER: usize = 1_024;
+/// Maximum serialised catalog bytes accepted from a single upstream MCP server (4 MiB).
+pub const MAX_CATALOG_BYTES_PER_SERVER: usize = 4 * 1024 * 1024;
+/// Safe baseline environment variables forwarded when `inherit_env` is `false` (default).
+const DEFAULT_SAFE_ENV_KEYS: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL",
+];
 
 /// Configuration for a single stdio upstream MCP server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,14 +52,11 @@ pub struct UpstreamServerConfig {
     /// Optional default per-call timeout in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    /// Whether to inherit the parent process environment before applying `env`.
-    /// Defaults to `true` to match standard MCP client configs.
-    #[serde(default = "default_inherit_env")]
+    /// Whether to inherit the full parent process environment before applying `env`.
+    /// Defaults to `false` (only a safe allowlist such as `PATH`/`HOME`/`USER` is
+    /// inherited unless explicitly opted in).
+    #[serde(default)]
     pub inherit_env: bool,
-}
-
-fn default_inherit_env() -> bool {
-    true
 }
 
 /// Multi-server upstream MCP configuration file format.
@@ -75,6 +84,23 @@ impl UpstreamConfig {
             UpstreamError::InvalidConfig(format!("failed to read {}: {e}", path.display()))
         })?;
         Self::from_json_str(&raw)
+    }
+
+    /// Returns a filtered copy containing only the requested server names.
+    /// When `names` is empty, returns a clone of `self`.
+    #[must_use]
+    pub fn filter_servers(&self, names: &[String]) -> Self {
+        if names.is_empty() {
+            return self.clone();
+        }
+        let wanted: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let servers = self
+            .servers
+            .iter()
+            .filter(|(k, _)| wanted.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        Self { servers }
     }
 
     /// Validates that configured server names and commands are non-empty.
@@ -126,18 +152,87 @@ pub enum UpstreamError {
     InvalidCatalog(#[from] SchemaError),
 }
 
+struct AsyncPipeWriter {
+    req_tx: Option<mpsc::SyncSender<String>>,
+    ack_rx: mpsc::Receiver<io::Result<()>>,
+}
+
+impl AsyncPipeWriter {
+    fn spawn<W: Write + Send + 'static>(mut writer: W) -> Self {
+        let (req_tx, req_rx) = mpsc::sync_channel::<String>(1);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+        thread::spawn(move || {
+            while let Ok(line) = req_rx.recv() {
+                let res = writeln!(writer, "{line}").and_then(|()| writer.flush());
+                let failed = res.is_err();
+                if ack_tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            req_tx: Some(req_tx),
+            ack_rx,
+        }
+    }
+
+    fn write_line_until(
+        &mut self,
+        server_name: &str,
+        line: String,
+        deadline: Instant,
+        budget_ms: u64,
+    ) -> Result<(), UpstreamError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(UpstreamError::Timeout {
+                server: server_name.to_owned(),
+                timeout_ms: budget_ms,
+            });
+        }
+        let Some(tx) = self.req_tx.as_ref() else {
+            return Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message: "upstream stdin writer is closed".to_owned(),
+            });
+        };
+        tx.send(line).map_err(|_| UpstreamError::Protocol {
+            server: server_name.to_owned(),
+            message: "upstream stdin writer exited unexpectedly".to_owned(),
+        })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match self.ack_rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(source)) => Err(UpstreamError::Io {
+                server: server_name.to_owned(),
+                source,
+            }),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(UpstreamError::Timeout {
+                server: server_name.to_owned(),
+                timeout_ms: budget_ms,
+            }),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message: "upstream stdin writer disconnected".to_owned(),
+            }),
+        }
+    }
+
+    fn close(&mut self) {
+        self.req_tx.take();
+    }
+}
+
 struct StdioSession {
     child: Child,
-    stdin: Option<ChildStdin>,
+    writer: AsyncPipeWriter,
     rx: mpsc::Receiver<Result<LineRead, io::Error>>,
     next_id: u64,
-    poisoned: bool,
 }
 
 impl StdioSession {
     fn terminate(&mut self) {
-        self.poisoned = true;
-        drop(self.stdin.take());
+        self.writer.close();
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -151,11 +246,101 @@ impl Drop for StdioSession {
     }
 }
 
+fn compute_deadline(now: Instant, budget: Duration) -> Instant {
+    let clamped = budget.min(Duration::from_millis(MAX_DEADLINE_MS));
+    now.checked_add(clamped)
+        .unwrap_or(now + Duration::from_secs(3_600))
+}
+
+fn spawn_session(
+    server_name: &str,
+    cfg: &UpstreamServerConfig,
+    max_line_bytes: usize,
+) -> Result<StdioSession, UpstreamError> {
+    let mut cmd = Command::new(&cfg.command);
+    cmd.args(&cfg.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    if !cfg.inherit_env {
+        cmd.env_clear();
+        for key in DEFAULT_SAFE_ENV_KEYS {
+            if let Ok(val) = env::var(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    if !cfg.env.is_empty() {
+        cmd.envs(&cfg.env);
+    }
+    if let Some(cwd) = &cfg.cwd {
+        cmd.current_dir(cwd);
+    }
+
+    let mut child = cmd.spawn().map_err(|source| UpstreamError::Spawn {
+        server: server_name.to_owned(),
+        source,
+    })?;
+
+    let stdin = child.stdin.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        UpstreamError::Protocol {
+            server: server_name.to_owned(),
+            message: "upstream stdin pipe unavailable".to_owned(),
+        }
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        UpstreamError::Protocol {
+            server: server_name.to_owned(),
+            message: "upstream stdout pipe unavailable".to_owned(),
+        }
+    })?;
+
+    let writer = AsyncPipeWriter::spawn(stdin);
+    let (tx, rx) = mpsc::sync_channel::<Result<LineRead, io::Error>>(STDOUT_QUEUE_CAPACITY);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, max_line_bytes) {
+                Ok(LineRead::Eof) => {
+                    let _ = tx.send(Ok(LineRead::Eof));
+                    break;
+                }
+                Ok(other) => {
+                    if tx.send(Ok(other)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(StdioSession {
+        child,
+        writer,
+        rx,
+        next_id: 1,
+    })
+}
+
 /// Pure-Rust stdio JSON-RPC 2.0 client for a single upstream MCP server process.
+///
+/// Automatically respawns and re-initialises the child process on the next call
+/// if a previous request timed out or encountered a transport/protocol error.
 pub struct StdioMcpClient {
     server_name: String,
+    config: UpstreamServerConfig,
     default_timeout: Duration,
-    session: Mutex<StdioSession>,
+    max_line_bytes: usize,
+    session: Mutex<Option<StdioSession>>,
 }
 
 impl StdioMcpClient {
@@ -182,85 +367,40 @@ impl StdioMcpClient {
             )));
         }
 
-        let mut cmd = Command::new(&cfg.command);
-        cmd.args(&cfg.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        if !cfg.inherit_env {
-            cmd.env_clear();
-        }
-        if !cfg.env.is_empty() {
-            cmd.envs(&cfg.env);
-        }
-        if let Some(cwd) = &cfg.cwd {
-            cmd.current_dir(cwd);
-        }
-
-        let mut child = cmd.spawn().map_err(|source| UpstreamError::Spawn {
-            server: server_name.clone(),
-            source,
-        })?;
-
-        let stdin = child.stdin.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            UpstreamError::Protocol {
-                server: server_name.clone(),
-                message: "upstream stdin pipe unavailable".to_owned(),
-            }
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            let _ = child.kill();
-            let _ = child.wait();
-            UpstreamError::Protocol {
-                server: server_name.clone(),
-                message: "upstream stdout pipe unavailable".to_owned(),
-            }
-        })?;
-
-        let (tx, rx) = mpsc::channel::<Result<LineRead, io::Error>>();
-        thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                match read_bounded_line(&mut reader, max_line_bytes) {
-                    Ok(LineRead::Eof) => {
-                        let _ = tx.send(Ok(LineRead::Eof));
-                        break;
-                    }
-                    Ok(other) => {
-                        if tx.send(Ok(other)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        break;
-                    }
-                }
-            }
-        });
-
         let default_timeout =
             Duration::from_millis(cfg.timeout_ms.unwrap_or(DEFAULT_UPSTREAM_TIMEOUT_MS));
         let client = Self {
             server_name,
+            config: cfg.clone(),
             default_timeout,
-            session: Mutex::new(StdioSession {
-                child,
-                stdin: Some(stdin),
-                rx,
-                next_id: 1,
-                poisoned: false,
-            }),
+            max_line_bytes,
+            session: Mutex::new(None),
         };
 
-        client.initialize()?;
+        let deadline = compute_deadline(Instant::now(), default_timeout);
+        let budget_ms = u64::try_from(default_timeout.as_millis()).unwrap_or(u64::MAX);
+        let mut guard = client.session.lock().map_err(|_| UpstreamError::Protocol {
+            server: client.server_name.clone(),
+            message: "upstream session lock poisoned".to_owned(),
+        })?;
+        client.ensure_connected(&mut guard, deadline, budget_ms)?;
+        drop(guard);
         Ok(client)
     }
 
-    fn initialize(&self) -> Result<(), UpstreamError> {
-        let _ = self.request(
+    fn ensure_connected(
+        &self,
+        slot: &mut Option<StdioSession>,
+        deadline: Instant,
+        budget_ms: u64,
+    ) -> Result<(), UpstreamError> {
+        if slot.is_some() {
+            return Ok(());
+        }
+        let mut session = spawn_session(&self.server_name, &self.config, self.max_line_bytes)?;
+        let init_res = send_request_on_session(
+            &self.server_name,
+            &mut session,
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -270,18 +410,44 @@ impl StdioMcpClient {
                     "version": env!("CARGO_PKG_VERSION")
                 }
             }),
-            Some(self.default_timeout),
-        )?;
-        self.notify("notifications/initialized", json!({}))?;
+            deadline,
+            budget_ms,
+        );
+        if let Err(err) = init_res {
+            session.terminate();
+            return Err(err);
+        }
+        let notify_res = send_notification_on_session(
+            &self.server_name,
+            &mut session,
+            "notifications/initialized",
+            json!({}),
+            deadline,
+            budget_ms,
+        );
+        if let Err(err) = notify_res {
+            session.terminate();
+            return Err(err);
+        }
+        *slot = Some(session);
         Ok(())
+    }
+
+    fn effective_budget(&self, timeout: Option<Duration>) -> Duration {
+        match timeout {
+            Some(t) => t.min(self.default_timeout),
+            None => self.default_timeout,
+        }
     }
 
     /// Introspects all tools exposed by this upstream MCP server via paginated
     /// `tools/list` requests.
     pub fn list_tools(&self, timeout: Option<Duration>) -> Result<Vec<ToolSpec>, UpstreamError> {
-        let budget = timeout.unwrap_or(self.default_timeout);
-        let deadline = Instant::now() + budget;
+        let budget = self.effective_budget(timeout);
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        let deadline = compute_deadline(Instant::now(), budget);
         let mut tools = Vec::new();
+        let mut total_bytes = 0usize;
         let mut cursor: Option<String> = None;
         let mut seen_cursors = BTreeSet::new();
 
@@ -290,7 +456,7 @@ impl StdioMcpClient {
             if remaining.is_zero() {
                 return Err(UpstreamError::Timeout {
                     server: self.server_name.clone(),
-                    timeout_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    timeout_ms: budget_ms,
                 });
             }
 
@@ -306,6 +472,26 @@ impl StdioMcpClient {
                 });
             };
             for item in arr {
+                if tools.len() >= MAX_TOOLS_PER_SERVER {
+                    return Err(UpstreamError::Protocol {
+                        server: self.server_name.clone(),
+                        message: format!(
+                            "tools/list exceeded maximum of {MAX_TOOLS_PER_SERVER} tools"
+                        ),
+                    });
+                }
+                let item_bytes = serde_json::to_vec(item)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                total_bytes = total_bytes.saturating_add(item_bytes);
+                if total_bytes > MAX_CATALOG_BYTES_PER_SERVER {
+                    return Err(UpstreamError::Protocol {
+                        server: self.server_name.clone(),
+                        message: format!(
+                            "tools/list catalog exceeded maximum of {MAX_CATALOG_BYTES_PER_SERVER} bytes"
+                        ),
+                    });
+                }
                 let spec: ToolSpec =
                     serde_json::from_value(item.clone()).map_err(|e| UpstreamError::Protocol {
                         server: self.server_name.clone(),
@@ -352,222 +538,286 @@ impl StdioMcpClient {
         Ok(normalise_tool_result(result))
     }
 
-    fn notify(&self, method: &str, params: Value) -> Result<(), UpstreamError> {
-        let mut session = self.session.lock().map_err(|_| UpstreamError::Protocol {
-            server: self.server_name.clone(),
-            message: "upstream session lock poisoned".to_owned(),
-        })?;
-        if session.poisoned {
-            return Err(UpstreamError::Protocol {
-                server: self.server_name.clone(),
-                message: "upstream session is closed after a previous error or timeout".to_owned(),
-            });
-        }
-        let payload = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params
-        }))
-        .map_err(|e| UpstreamError::Protocol {
-            server: self.server_name.clone(),
-            message: format!("failed to serialise notification: {e}"),
-        })?;
-        let Some(stdin) = session.stdin.as_mut() else {
-            return Err(UpstreamError::Protocol {
-                server: self.server_name.clone(),
-                message: "upstream stdin closed".to_owned(),
-            });
-        };
-        writeln!(stdin, "{payload}")
-            .and_then(|()| stdin.flush())
-            .map_err(|source| UpstreamError::Io {
-                server: self.server_name.clone(),
-                source,
-            })?;
-        Ok(())
-    }
-
     fn request(
         &self,
         method: &str,
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, UpstreamError> {
-        let budget = timeout.unwrap_or(self.default_timeout);
+        let budget = self.effective_budget(timeout);
         let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-        let deadline = Instant::now() + budget;
+        let deadline = compute_deadline(Instant::now(), budget);
 
-        let mut session = self.session.lock().map_err(|_| UpstreamError::Protocol {
+        let mut guard = self.session.lock().map_err(|_| UpstreamError::Protocol {
             server: self.server_name.clone(),
             message: "upstream session lock poisoned".to_owned(),
         })?;
-        if session.poisoned {
-            return Err(UpstreamError::Protocol {
+
+        if Instant::now() >= deadline {
+            return Err(UpstreamError::Timeout {
                 server: self.server_name.clone(),
-                message: "upstream session is closed after a previous error or timeout".to_owned(),
+                timeout_ms: budget_ms,
             });
         }
 
-        let id = session.next_id;
-        session.next_id = session.next_id.saturating_add(1);
-
-        let payload = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params
-        }))
-        .map_err(|e| UpstreamError::Protocol {
-            server: self.server_name.clone(),
-            message: format!("failed to serialise request: {e}"),
-        })?;
-
-        let Some(stdin) = session.stdin.as_mut() else {
-            session.terminate();
+        self.ensure_connected(&mut guard, deadline, budget_ms)?;
+        let Some(session) = guard.as_mut() else {
             return Err(UpstreamError::Protocol {
                 server: self.server_name.clone(),
-                message: "upstream stdin closed".to_owned(),
+                message: "upstream session unavailable after connect".to_owned(),
             });
         };
-        if let Err(source) = writeln!(stdin, "{payload}").and_then(|()| stdin.flush()) {
-            session.terminate();
-            return Err(UpstreamError::Io {
-                server: self.server_name.clone(),
-                source,
+
+        let res = send_request_on_session(
+            &self.server_name,
+            session,
+            method,
+            params,
+            deadline,
+            budget_ms,
+        );
+        match &res {
+            // Remote JSON-RPC errors keep the transport clean and reusable.
+            Ok(_) | Err(UpstreamError::RemoteError { .. }) => res,
+            // Timeouts, I/O errors, and protocol desyncs tear down the session so
+            // the next call cleanly respawns the upstream process.
+            Err(_) => {
+                if let Some(mut dead) = guard.take() {
+                    dead.terminate();
+                }
+                res
+            }
+        }
+    }
+}
+
+fn send_notification_on_session(
+    server_name: &str,
+    session: &mut StdioSession,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    budget_ms: u64,
+) -> Result<(), UpstreamError> {
+    let payload = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params
+    }))
+    .map_err(|e| UpstreamError::Protocol {
+        server: server_name.to_owned(),
+        message: format!("failed to serialise notification: {e}"),
+    })?;
+    session
+        .writer
+        .write_line_until(server_name, payload, deadline, budget_ms)
+}
+
+fn send_request_on_session(
+    server_name: &str,
+    session: &mut StdioSession,
+    method: &str,
+    params: Value,
+    deadline: Instant,
+    budget_ms: u64,
+) -> Result<Value, UpstreamError> {
+    if Instant::now() >= deadline {
+        return Err(UpstreamError::Timeout {
+            server: server_name.to_owned(),
+            timeout_ms: budget_ms,
+        });
+    }
+
+    let id = session.next_id;
+    session.next_id = session.next_id.saturating_add(1);
+
+    let payload = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    }))
+    .map_err(|e| UpstreamError::Protocol {
+        server: server_name.to_owned(),
+        message: format!("failed to serialise request: {e}"),
+    })?;
+
+    session
+        .writer
+        .write_line_until(server_name, payload, deadline, budget_ms)?;
+
+    let mut skipped = 0usize;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(UpstreamError::Timeout {
+                server: server_name.to_owned(),
+                timeout_ms: budget_ms,
             });
         }
-
-        let mut skipped = 0usize;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                session.terminate();
+        let remaining = deadline.saturating_duration_since(now);
+        let line_read = match session.rx.recv_timeout(remaining) {
+            Ok(Ok(lr)) => lr,
+            Ok(Err(source)) => {
+                return Err(UpstreamError::Io {
+                    server: server_name.to_owned(),
+                    source,
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 return Err(UpstreamError::Timeout {
-                    server: self.server_name.clone(),
+                    server: server_name.to_owned(),
                     timeout_ms: budget_ms,
                 });
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let line_read = match session.rx.recv_timeout(remaining) {
-                Ok(Ok(lr)) => lr,
-                Ok(Err(source)) => {
-                    session.terminate();
-                    return Err(UpstreamError::Io {
-                        server: self.server_name.clone(),
-                        source,
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    session.terminate();
-                    return Err(UpstreamError::Timeout {
-                        server: self.server_name.clone(),
-                        timeout_ms: budget_ms,
-                    });
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: "upstream server closed stdout before replying".to_owned(),
-                    });
-                }
-            };
-
-            let raw_line = match line_read {
-                LineRead::Eof => {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: "upstream server closed stdout before replying".to_owned(),
-                    });
-                }
-                LineRead::TooLong => {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: "upstream response line exceeded maximum allowed length"
-                            .to_owned(),
-                    });
-                }
-                LineRead::InvalidUtf8 => {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: "upstream response contained invalid UTF-8".to_owned(),
-                    });
-                }
-                LineRead::Line(s) => s,
-            };
-
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let val: Value = serde_json::from_str(trimmed).map_err(|e| {
-                session.terminate();
-                UpstreamError::Protocol {
-                    server: self.server_name.clone(),
-                    message: format!("invalid JSON from upstream server: {e}"),
-                }
-            })?;
-
-            let Some(obj) = val.as_object() else {
-                session.terminate();
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(UpstreamError::Protocol {
-                    server: self.server_name.clone(),
-                    message: "upstream JSON-RPC message must be an object".to_owned(),
-                });
-            };
-
-            // Ignore server-initiated notifications (no `id` field).
-            let Some(msg_id) = obj.get("id") else {
-                skipped += 1;
-                if skipped > MAX_SKIPPED_MESSAGES {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: "upstream server sent too many notifications without replying"
-                            .to_owned(),
-                    });
-                }
-                continue;
-            };
-
-            if msg_id.as_u64() != Some(id) {
-                // Skip mismatched or server-initiated request IDs safely up to the cap.
-                skipped += 1;
-                if skipped > MAX_SKIPPED_MESSAGES {
-                    session.terminate();
-                    return Err(UpstreamError::Protocol {
-                        server: self.server_name.clone(),
-                        message: format!(
-                            "upstream server did not reply to request id {id} within {MAX_SKIPPED_MESSAGES} messages"
-                        ),
-                    });
-                }
-                continue;
-            }
-
-            if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
-                let code = err_obj
-                    .get("code")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(-32603);
-                let message = err_obj
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown upstream MCP error")
-                    .to_owned();
-                return Err(UpstreamError::RemoteError {
-                    server: self.server_name.clone(),
-                    code,
-                    message,
+                    server: server_name.to_owned(),
+                    message: "upstream server closed stdout before replying".to_owned(),
                 });
             }
+        };
 
-            return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
+        let raw_line = match line_read {
+            LineRead::Eof => {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream server closed stdout before replying".to_owned(),
+                });
+            }
+            LineRead::TooLong => {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream response line exceeded maximum allowed length".to_owned(),
+                });
+            }
+            LineRead::InvalidUtf8 => {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream response contained invalid UTF-8".to_owned(),
+                });
+            }
+            LineRead::Line(s) => s,
+        };
+
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| UpstreamError::Protocol {
+            server: server_name.to_owned(),
+            message: format!("invalid JSON from upstream server: {e}"),
+        })?;
+
+        let Some(obj) = val.as_object() else {
+            return Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message: "upstream JSON-RPC message must be an object".to_owned(),
+            });
+        };
+
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message: "upstream JSON-RPC message missing jsonrpc: '2.0'".to_owned(),
+            });
+        }
+
+        // Messages with a `method` field are server-initiated notifications or
+        // requests (never replies to our pending request, even if they reuse `id`).
+        if let Some(srv_method) = obj.get("method").and_then(Value::as_str) {
+            if let Some(req_id) = obj.get("id") {
+                let reply = if srv_method == "ping" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {}
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("client does not implement method '{srv_method}'")
+                        }
+                    })
+                };
+                if let Ok(encoded) = serde_json::to_string(&reply) {
+                    session
+                        .writer
+                        .write_line_until(server_name, encoded, deadline, budget_ms)?;
+                }
+            }
+            skipped += 1;
+            if skipped > MAX_SKIPPED_MESSAGES {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream server sent too many messages without replying".to_owned(),
+                });
+            }
+            continue;
+        }
+
+        let Some(msg_id) = obj.get("id") else {
+            return Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message: "upstream JSON-RPC response missing 'id'".to_owned(),
+            });
+        };
+
+        if msg_id.as_u64() != Some(id) {
+            skipped += 1;
+            if skipped > MAX_SKIPPED_MESSAGES {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: format!(
+                        "upstream server did not reply to request id {id} within {MAX_SKIPPED_MESSAGES} messages"
+                    ),
+                });
+            }
+            continue;
+        }
+
+        let has_result = obj.contains_key("result");
+        let has_error = obj.contains_key("error");
+        if has_result == has_error {
+            return Err(UpstreamError::Protocol {
+                server: server_name.to_owned(),
+                message:
+                    "upstream JSON-RPC response must contain exactly one of 'result' or 'error'"
+                        .to_owned(),
+            });
+        }
+
+        if let Some(err_val) = obj.get("error") {
+            let Some(err_obj) = err_val.as_object() else {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream JSON-RPC 'error' field must be an object".to_owned(),
+                });
+            };
+            let Some(code) = err_obj.get("code").and_then(Value::as_i64) else {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream JSON-RPC 'error.code' must be an integer".to_owned(),
+                });
+            };
+            let Some(message) = err_obj.get("message").and_then(Value::as_str) else {
+                return Err(UpstreamError::Protocol {
+                    server: server_name.to_owned(),
+                    message: "upstream JSON-RPC 'error.message' must be a string".to_owned(),
+                });
+            };
+            return Err(UpstreamError::RemoteError {
+                server: server_name.to_owned(),
+                code,
+                message: message.to_owned(),
+            });
+        }
+
+        return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
     }
 }
 
@@ -708,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_mcp_servers_and_servers_aliases() {
+    fn parses_mcp_servers_and_defaults_to_safe_env_allowlist() {
         let raw = r#"{
             "mcpServers": {
                 "demo": {
@@ -723,6 +973,6 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.servers["demo"].command, "echo");
-        assert!(cfg.servers["demo"].inherit_env);
+        assert!(!cfg.servers["demo"].inherit_env);
     }
 }

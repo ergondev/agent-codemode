@@ -259,10 +259,12 @@ impl McpServer {
                 if let Some(req_calls) = args.get("maxToolCalls").and_then(Value::as_u64)
                     && let Ok(parsed) = usize::try_from(req_calls)
                 {
-                    limits.max_tool_calls = parsed.min(self.max_limits.max_tool_calls);
+                    limits.max_tool_calls = parsed.clamp(1, self.max_limits.max_tool_calls.max(1));
                 }
                 if let Some(req_ms) = args.get("timeoutMs").and_then(Value::as_u64) {
-                    limits.max_wall_time_ms = req_ms.min(self.max_limits.max_wall_time_ms);
+                    let min_ms = 100_u64.min(self.max_limits.max_wall_time_ms);
+                    limits.max_wall_time_ms =
+                        req_ms.clamp(min_ms, self.max_limits.max_wall_time_ms);
                 }
 
                 let exec_result = if let Some(executor) = &self.subprocess {

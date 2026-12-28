@@ -132,3 +132,87 @@ fn serve_isolates_timeouts_memory_bombs_and_stays_alive() {
     let _ = child.wait();
     let _ = std::fs::remove_file(&catalog_path);
 }
+
+#[test]
+fn oversized_tool_reply_does_not_shift_subsequent_tool_results() {
+    let dir = std::env::temp_dir().join(format!("agent-codemode-m1-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let config_path = dir.join("servers.json");
+
+    let mock_script = r#"
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    req_id = msg["id"]
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [
+            {"name": "huge", "inputSchema": {"type": "object", "properties": {}}},
+            {"name": "echo", "inputSchema": {"type": "object", "required": ["v"], "properties": {"v": {"type": "string"}}}}
+        ]}}
+    elif m == "tools/call":
+        name = msg["params"]["name"]
+        if name == "huge":
+            # 3 MiB JSON-encoded numbers array that expands past 8 MiB when re-serialised
+            # if unguarded; 500_000 copies of 1e15 (~2.5 MiB in input, ~10 MiB as 1000000000000000.0).
+            arr_text = "[" + ",".join(["1e15"] * 450000) + "]"
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": arr_text}], "isError": False}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"v": msg["params"]["arguments"]["v"]}, "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    let cfg = json!({
+        "mcpServers": {
+            "srv": {
+                "command": "python3",
+                "args": ["-u", "-c", mock_script],
+                "timeout_ms": 5000
+            }
+        }
+    });
+    std::fs::write(&config_path, cfg.to_string()).ok();
+
+    let output = Command::new(bin_path())
+        .args([
+            "run",
+            "--config",
+            config_path.to_str().unwrap_or_default(),
+            "--timeout-ms",
+            "5000",
+            "--code",
+            r#"
+            let hugeErr = null;
+            try {
+                await tools.srv.huge({});
+            } catch (e) {
+                hugeErr = String(e);
+            }
+            const second = await tools.srv.echo({ v: "expected-second" });
+            return { hadErr: hugeErr !== null, second };
+            "#,
+        ])
+        .output()
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+
+    let _ = std::fs::remove_file(&config_path);
+    assert!(
+        output.status.success(),
+        "run failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| unreachable!());
+    assert_eq!(parsed["value"]["hadErr"], json!(true));
+    assert_eq!(parsed["value"]["second"], json!({ "v": "expected-second" }));
+}
