@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
+use codemode_mcp::upstream::{UpstreamConfig, UpstreamMcpDispatcher};
 use codemode_mcp::{FixtureDispatcher, McpServer};
-use codemode_runtime::ExecutionLimits;
 use codemode_runtime::subprocess::{SubprocessExecutor, run_worker_stdio};
+use codemode_runtime::{ExecutionLimits, ToolDispatcher};
 use codemode_schema::Catalog;
 use codemode_tsgen::{TsGenOptions, generate_declarations};
 use std::collections::BTreeMap;
@@ -25,11 +26,26 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate TypeScript (.d.ts) bindings from a JSON MCP catalog file.
-    GenTypes {
-        /// Path to the JSON MCP catalog file.
+    /// Introspect one or more live stdio MCP servers and emit a catalog JSON file.
+    Introspect {
+        /// Path to a JSON upstream MCP server config file (`{"mcpServers": {...}}`).
         #[arg(long)]
-        catalog: PathBuf,
+        config: PathBuf,
+        /// Optional output path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Filter to specific MCP server names.
+        #[arg(long = "server")]
+        servers: Vec<String>,
+    },
+    /// Generate TypeScript (.d.ts) bindings from a catalog JSON or live upstream MCP config.
+    GenTypes {
+        /// Path to a static JSON MCP catalog file.
+        #[arg(long, conflicts_with = "config")]
+        catalog: Option<PathBuf>,
+        /// Path to a live upstream MCP server config file (`{"mcpServers": {...}}`).
+        #[arg(long, conflicts_with = "catalog")]
+        config: Option<PathBuf>,
         /// Optional output path (prints to stdout when omitted).
         #[arg(long)]
         out: Option<PathBuf>,
@@ -39,11 +55,14 @@ enum Command {
     },
     /// Execute a TypeScript or JavaScript snippet inside an isolated sandbox worker.
     Run {
-        /// Path to the JSON MCP catalog file.
-        #[arg(long)]
-        catalog: PathBuf,
-        /// Optional JSON map of fixture tool responses ("server.tool": <json>).
-        #[arg(long)]
+        /// Path to a static JSON MCP catalog file.
+        #[arg(long, conflicts_with = "config")]
+        catalog: Option<PathBuf>,
+        /// Path to a live upstream MCP server config file (`{"mcpServers": {...}}`).
+        #[arg(long, conflicts_with = "catalog")]
+        config: Option<PathBuf>,
+        /// Optional JSON map of fixture tool responses ("server.tool": <json>) for `--catalog`.
+        #[arg(long, conflicts_with = "config")]
         fixtures: Option<PathBuf>,
         /// Inline TypeScript or JavaScript snippet.
         #[arg(long, conflicts_with = "file")]
@@ -63,11 +82,14 @@ enum Command {
     },
     /// Run the stdio MCP JSON-RPC 2.0 server.
     Serve {
-        /// Path to the JSON MCP catalog file.
-        #[arg(long)]
-        catalog: PathBuf,
-        /// Optional JSON map of fixture tool responses ("server.tool": <json>).
-        #[arg(long)]
+        /// Path to a static JSON MCP catalog file.
+        #[arg(long, conflicts_with = "config")]
+        catalog: Option<PathBuf>,
+        /// Path to a live upstream MCP server config file (`{"mcpServers": {...}}`).
+        #[arg(long, conflicts_with = "catalog")]
+        config: Option<PathBuf>,
+        /// Optional JSON map of fixture tool responses ("server.tool": <json>) for `--catalog`.
+        #[arg(long, conflicts_with = "config")]
         fixtures: Option<PathBuf>,
         /// Maximum host tool calls per execution.
         #[arg(long, default_value_t = 64)]
@@ -108,6 +130,27 @@ fn load_fixtures(path: Option<&PathBuf>) -> Result<FixtureDispatcher, String> {
     Ok(FixtureDispatcher::new(parsed))
 }
 
+fn load_catalog_and_dispatcher(
+    catalog_path: Option<&PathBuf>,
+    config_path: Option<&PathBuf>,
+    fixtures_path: Option<&PathBuf>,
+) -> Result<(Catalog, Arc<dyn ToolDispatcher>), String> {
+    match (catalog_path, config_path) {
+        (Some(cat_path), None) => {
+            let cat = load_catalog(cat_path)?;
+            let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(load_fixtures(fixtures_path)?);
+            Ok((cat, dispatcher))
+        }
+        (None, Some(cfg_path)) => {
+            let cfg = UpstreamConfig::from_file(cfg_path).map_err(|e| e.to_string())?;
+            let (dispatcher, cat) =
+                UpstreamMcpDispatcher::connect_all(&cfg).map_err(|e| e.to_string())?;
+            Ok((cat, Arc::new(dispatcher)))
+        }
+        _ => Err("provide either --catalog or --config".to_owned()),
+    }
+}
+
 fn current_executor() -> Result<SubprocessExecutor, String> {
     let exe = env::current_exe()
         .map_err(|e| format!("failed to resolve current executable for sandbox worker: {e}"))?;
@@ -128,12 +171,43 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Worker => run_worker_stdio(),
-        Command::GenTypes {
-            catalog,
+        Command::Introspect {
+            config,
             out,
             servers,
         } => {
-            let cat = load_catalog(&catalog)?.filter_servers(&servers);
+            let cfg = UpstreamConfig::from_file(&config)
+                .map_err(|e| e.to_string())?
+                .filter_servers(&servers);
+            let (_dispatcher, cat) =
+                UpstreamMcpDispatcher::connect_all(&cfg).map_err(|e| e.to_string())?;
+            let encoded = serde_json::to_string_pretty(&cat).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                fs::write(&out_path, format!("{encoded}\n"))
+                    .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            } else {
+                println!("{encoded}");
+            }
+            Ok(())
+        }
+        Command::GenTypes {
+            catalog,
+            config,
+            out,
+            servers,
+        } => {
+            let cat = match (catalog, config) {
+                (Some(cat_path), None) => load_catalog(&cat_path)?.filter_servers(&servers),
+                (None, Some(cfg_path)) => {
+                    let cfg = UpstreamConfig::from_file(&cfg_path)
+                        .map_err(|e| e.to_string())?
+                        .filter_servers(&servers);
+                    let (_dispatcher, cat) =
+                        UpstreamMcpDispatcher::connect_all(&cfg).map_err(|e| e.to_string())?;
+                    cat
+                }
+                _ => return Err("provide either --catalog or --config".to_owned()),
+            };
             let dts =
                 generate_declarations(&cat, &TsGenOptions::default()).map_err(|e| e.to_string())?;
             if let Some(out_path) = out {
@@ -146,6 +220,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Run {
             catalog,
+            config,
             fixtures,
             code,
             file,
@@ -153,9 +228,8 @@ fn run(cli: Cli) -> Result<(), String> {
             timeout_ms,
             max_memory_mib,
         } => {
-            let cat = load_catalog(&catalog)?;
-            let dispatcher: Arc<dyn codemode_runtime::ToolDispatcher> =
-                Arc::new(load_fixtures(fixtures.as_ref())?);
+            let (cat, dispatcher) =
+                load_catalog_and_dispatcher(catalog.as_ref(), config.as_ref(), fixtures.as_ref())?;
             let snippet = match (code, file) {
                 (Some(c), None) => c,
                 (None, Some(f)) => fs::read_to_string(&f)
@@ -178,13 +252,14 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Serve {
             catalog,
+            config,
             fixtures,
             max_calls,
             timeout_ms,
             max_memory_mib,
         } => {
-            let cat = load_catalog(&catalog)?;
-            let dispatcher = Arc::new(load_fixtures(fixtures.as_ref())?);
+            let (cat, dispatcher) =
+                load_catalog_and_dispatcher(catalog.as_ref(), config.as_ref(), fixtures.as_ref())?;
             let limits = ExecutionLimits {
                 max_tool_calls: max_calls,
                 max_wall_time_ms: timeout_ms,

@@ -31,6 +31,8 @@ pub enum DispatchError {
     UnknownServer { server: String },
     #[error("unknown MCP tool '{tool}' on server '{server}'")]
     UnknownTool { server: String, tool: String },
+    #[error("tool call timed out after {limit_ms}ms")]
+    Timeout { limit_ms: u64 },
     #[error("tool call failed: {0}")]
     Transport(String),
 }
@@ -43,6 +45,18 @@ pub enum DispatchError {
 /// Schema validation and policy enforcement.
 pub trait ToolDispatcher: Send + Sync {
     fn call(&self, request: ToolCallRequest) -> Result<ToolCallResponse, DispatchError>;
+
+    /// Invokes a tool with an optional remaining wall-clock deadline.
+    ///
+    /// Dispatchers backed by live upstream transports should override this
+    /// method to bound I/O waits to the remaining execution budget.
+    fn call_with_deadline(
+        &self,
+        request: ToolCallRequest,
+        _timeout: Option<Duration>,
+    ) -> Result<ToolCallResponse, DispatchError> {
+        self.call(request)
+    }
 }
 
 /// Resource limits enforced on every sandboxed execution.
@@ -140,15 +154,20 @@ struct SandboxState {
 }
 
 impl SandboxState {
-    fn check_deadline(&self) -> Result<(), String> {
+    fn remaining_budget(&self) -> Result<Duration, String> {
+        let limit = Duration::from_millis(self.limits.max_wall_time_ms);
         let elapsed = self.started_at.elapsed();
-        if elapsed > Duration::from_millis(self.limits.max_wall_time_ms) {
+        if elapsed >= limit {
             return Err(format!(
                 "execution timed out after {}ms",
                 self.limits.max_wall_time_ms
             ));
         }
-        Ok(())
+        Ok(limit.saturating_sub(elapsed))
+    }
+
+    fn check_deadline(&self) -> Result<(), String> {
+        self.remaining_budget().map(|_| ())
     }
 
     fn record_console(&mut self, level: &str, message: String) {
@@ -177,7 +196,7 @@ impl SandboxState {
         tool: &str,
         arguments: Value,
     ) -> Result<ToolCallResponse, String> {
-        self.check_deadline()?;
+        let remaining = self.remaining_budget()?;
         if self.tool_calls >= self.limits.max_tool_calls {
             return Err(format!(
                 "tool call budget exceeded (max {} calls per run)",
@@ -195,11 +214,14 @@ impl SandboxState {
         self.tool_calls += 1;
         let response = self
             .dispatcher
-            .call(ToolCallRequest {
-                server: server.to_owned(),
-                tool: tool.to_owned(),
-                arguments,
-            })
+            .call_with_deadline(
+                ToolCallRequest {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    arguments,
+                },
+                Some(remaining),
+            )
             .map_err(|err| err.to_string())?;
         self.check_deadline()?;
         Ok(response)

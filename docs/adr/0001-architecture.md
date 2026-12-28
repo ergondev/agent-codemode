@@ -22,8 +22,8 @@ Build `ergondev/agent-codemode` as a pure-Rust multi-crate workspace with zero e
    - Runs code inside an embedded pure-Rust JavaScript engine (`boa_engine`) with no filesystem, network, process, or environment bindings.
    - Enforces deterministic execution limits: wall-clock timeout, loop iteration cap, recursion depth cap, maximum tool calls per run, maximum console entries, and maximum output byte size.
    - Bridges `tools.<server>.<tool>(args)` and `callTool(server, tool, args)` through a pluggable Rust `ToolDispatcher` trait so callers can wire upstream MCP servers, policy guards (`agent-guard`), or deterministic test doubles.
-4. **`codemode-mcp`** — Stdio MCP JSON-RPC 2.0 server exposing `codemode_list_servers`, `codemode_get_bindings`, and `codemode_execute` (backed by pluggable `ToolDispatcher` implementations, with fixture dispatch included in MVP and live upstream MCP transport planned next).
-5. **`codemode-cli`** — `agent-codemode` binary providing `gen-types`, `run`, and `serve` subcommands.
+4. **`codemode-mcp`** — Stdio MCP JSON-RPC 2.0 server exposing `codemode_list_servers`, `codemode_get_bindings`, and `codemode_execute`, plus a live stdio upstream MCP client bridge (`StdioMcpClient`, `UpstreamMcpDispatcher`) supporting `initialize`, paginated `tools/list` introspection, and `tools/call` forwarding with per-call wall-clock deadlines.
+5. **`codemode-cli`** — `agent-codemode` binary providing `introspect`, `gen-types`, `run`, and `serve` subcommands against either static catalogs/fixtures or live `--config` upstream MCP servers.
 
 ## 3. Separation of Concerns
 
