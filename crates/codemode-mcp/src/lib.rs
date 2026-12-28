@@ -259,7 +259,7 @@ impl McpServer {
                 if let Some(req_calls) = args.get("maxToolCalls").and_then(Value::as_u64)
                     && let Ok(parsed) = usize::try_from(req_calls)
                 {
-                    limits.max_tool_calls = parsed.clamp(1, self.max_limits.max_tool_calls.max(1));
+                    limits.max_tool_calls = parsed.min(self.max_limits.max_tool_calls);
                 }
                 if let Some(req_ms) = args.get("timeoutMs").and_then(Value::as_u64) {
                     let min_ms = 100_u64.min(self.max_limits.max_wall_time_ms);
@@ -592,5 +592,41 @@ mod tests {
         assert!(lines[4].contains("\"result\":{}"));
         assert!(lines[5].contains("\"id\":9"));
         assert!(lines[5].contains("\"result\":{}"));
+    }
+
+    #[test]
+    fn max_tool_calls_zero_cannot_be_raised_by_client() {
+        let catalog = Catalog::new(vec![ServerSpec {
+            name: "demo".into(),
+            description: None,
+            tools: vec![ToolSpec {
+                name: "ping".into(),
+                description: None,
+                input_schema: json!({ "type": "object", "properties": {} }),
+                output_schema: None,
+            }],
+        }]);
+        let mut responses = BTreeMap::new();
+        responses.insert(("demo".into(), "ping".into()), json!({ "ok": true }));
+        let limits = ExecutionLimits {
+            max_tool_calls: 0,
+            ..ExecutionLimits::default()
+        };
+        let server = McpServer::new(catalog, Arc::new(FixtureDispatcher::new(responses)), limits);
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"codemode_execute\",\"arguments\":{\"code\":\"return await tools.demo.ping({});\",\"maxToolCalls\":5}}}\n";
+        let mut out = Vec::new();
+        server
+            .serve_stdio(Cursor::new(input.as_bytes()), &mut out)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let parsed: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
+        assert_eq!(parsed["result"]["isError"], json!(true));
+        let msg = parsed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            msg.contains("tool call budget exceeded"),
+            "expected budget error, got: {msg}"
+        );
     }
 }

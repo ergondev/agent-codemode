@@ -233,10 +233,26 @@ struct StdioSession {
 impl StdioSession {
     fn terminate(&mut self) {
         self.writer.close();
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        kill_child_process_tree(&mut self.child);
+    }
+}
+
+#[cfg(unix)]
+fn kill_child_process_tree(child: &mut Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pgid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_child_process_tree(child: &mut Child) {
+    if let Ok(None) = child.try_wait() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -276,6 +292,11 @@ fn spawn_session(
     }
     if let Some(cwd) = &cfg.cwd {
         cmd.current_dir(cwd);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
     }
 
     let mut child = cmd.spawn().map_err(|source| UpstreamError::Spawn {

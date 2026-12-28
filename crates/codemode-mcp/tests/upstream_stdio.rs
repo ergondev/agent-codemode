@@ -436,3 +436,110 @@ fn invalid_upstream_command_returns_spawn_error() {
     let err = UpstreamMcpDispatcher::connect_all(&cfg).err();
     assert!(matches!(err, Some(UpstreamError::Spawn { .. })));
 }
+
+#[cfg(unix)]
+#[test]
+fn wrapped_upstream_process_group_is_reaped_on_repeated_timeouts() {
+    let dir =
+        std::env::temp_dir().join(format!("agent-codemode-pgroup-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let pid_file = dir.join("child_pids.txt");
+    let _ = std::fs::remove_file(&pid_file);
+
+    let py_server = r#"
+import json, os, sys, time
+
+pid_path = sys.argv[1]
+with open(pid_path, "a") as f:
+    f.write(f"{os.getpid()}\n")
+    f.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    req_id = msg["id"]
+    m = msg.get("method")
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "hang", "inputSchema": {"type": "object", "properties": {}}}]}}
+    elif m == "tools/call":
+        time.sleep(30)
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"structuredContent": {"ok": True}, "isError": False}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+
+    // Wrap python3 in `sh -c` without `exec` so sh spawns a child process in the same process group.
+    let shell_cmd = r#"python3 -u -c "$PY_SRV" "$PID_FILE"; status=$?; exit $status"#;
+    let mut env = BTreeMap::new();
+    env.insert("PY_SRV".to_owned(), py_server.to_owned());
+    env.insert(
+        "PID_FILE".to_owned(),
+        pid_file.to_string_lossy().into_owned(),
+    );
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "wrapped".to_owned(),
+        UpstreamServerConfig {
+            command: "sh".to_owned(),
+            args: vec!["-c".to_owned(), shell_cmd.to_owned()],
+            env,
+            cwd: None,
+            description: None,
+            timeout_ms: Some(5_000),
+            inherit_env: false,
+        },
+    );
+    let cfg = UpstreamConfig { servers };
+    let (dispatcher, catalog) = UpstreamMcpDispatcher::connect_all(&cfg)
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let dispatcher: Arc<dyn ToolDispatcher> = Arc::new(dispatcher);
+
+    // Trigger 3 consecutive timeouts (each kills and respawns on the next call).
+    for _ in 0..3 {
+        let limits = ExecutionLimits {
+            max_wall_time_ms: 200,
+            ..ExecutionLimits::default()
+        };
+        let rt = CodemodeRuntime::new(catalog.clone(), Arc::clone(&dispatcher), limits)
+            .ok()
+            .unwrap_or_else(|| unreachable!());
+        let err = rt.execute("return await tools.wrapped.hang({});").err();
+        assert!(err.is_some(), "expected wrapped upstream call to time out");
+    }
+    drop(dispatcher);
+
+    // Give the OS a moment to reap SIGKILLed grandchildren.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let pid_text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&pid_file);
+    let pids: Vec<i32> = pid_text
+        .lines()
+        .filter_map(|l| l.trim().parse::<i32>().ok())
+        .collect();
+    assert!(
+        pids.len() >= 3,
+        "expected at least 3 spawned wrapped server PIDs, got {pids:?}"
+    );
+    for pid in pids {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(
+            !alive,
+            "orphaned wrapped upstream child PID {pid} is still alive after process-group kill"
+        );
+    }
+}
