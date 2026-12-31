@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-codemode icon" width="96" height="96" />
+</p>
+
 # agent-codemode
 
 Rust Code Mode runtime and typed TypeScript MCP binding generator for the [Agent Foundry](https://github.com/ergondev/agent-foundry) ecosystem.
